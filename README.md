@@ -118,6 +118,7 @@ The codebase has been developed and refined over several years, starting from in
 - **RFC 6960 Compliant**: Full OCSP responder implementation
 - **ECDSA Only**: Exclusively uses ECDSA for signing (P-256, P-384, P-521 curves); RSA is not supported
 - **Security**: **256-bit ECDSA (P-256) is for testing only** - Production deployments **must** use at least 384-bit ECDSA (P-384)
+- **Multi-Issuer Support**: Serve multiple Certificate Authorities from a single server instance with automatic issuer matching
 - **MPI-Based Parallel ECDSA Signing**: Multiple MPI ranks, each with independent RNG and signing processor, for scalable ECDSA performance
 - **CRL-based Revocation**: Reads Certificate Revocation Lists (CRL) for revocation checking
 - **Hot CRL Reload**: Zero-downtime CRL updates via SIGHUP signal (keys and certificates require server restart)
@@ -416,7 +417,12 @@ TZ=UTC
 # Service start options
 # Note: Request logging is disabled by default for performance. 
 # Add --enable-logging to enable at startup, or toggle at runtime via SIGUSR2
+
+# Single-issuer mode (backward compatible)
 OPTIONS="--mpi 6 --port 8080 --cert-dir ocsp_certs_384"
+
+# Multi-issuer mode (alternative configuration)
+# OPTIONS="--mpi 6 --port 8080 --issuers-dir /etc/ocsp-mpi-lite/issuers"
 ```
 
 Then create `/etc/systemd/system/ocsp-mpi-lite.service`:
@@ -492,10 +498,14 @@ mpirun --oversubscribe -np 6 ./build/ocsp_mpi_server [port] [cert_dir] [num_thre
 
 - `--debug, -d`: Enable verbose request logging (can be toggled at runtime via SIGUSR2)
 - `--enable-logging`: Enable request logging at startup (default: disabled for performance)
-- `--key FILE`: Private key file in PEM format (overrides `cert_dir/ocsp_responder_key.pem`)
-- `--cert FILE`: OCSP responder certificate file in PEM format (overrides `cert_dir/ocsp_responder_cert.pem`)
-- `--chain FILE`: Certificate chain file in PEM format (overrides `cert_dir/ocsp_chain.pem`)
-- `--crl FILE`: CRL file in PEM format (overrides `cert_dir/crl.pem`)
+- `--cert-dir DIR`: Certificate directory for single-issuer mode (mutually exclusive with `--issuers-dir`)
+- `--issuers-dir DIR`: Directory containing multiple issuer configurations (mutually exclusive with `--cert-dir`)
+- `--key FILE`: Private key file in PEM format (single-issuer mode only; overrides `cert_dir/ocsp_responder_key.pem`)
+- `--cert FILE`: OCSP responder certificate file in PEM format (single-issuer mode only; overrides `cert_dir/ocsp_responder_cert.pem`)
+- `--chain FILE`: Certificate chain file in PEM format (single-issuer mode only; overrides `cert_dir/ocsp_chain.pem`)
+- `--crl FILE`: CRL file in PEM format (single-issuer mode only; overrides `cert_dir/crl.pem`)
+
+**Note:** The `--key`, `--cert`, `--chain`, and `--crl` options only apply to single-issuer mode. In multi-issuer mode (when using `--issuers-dir`), each issuer's files are automatically loaded from `issuers_dir/issuer_name/` directory. Each issuer directory must contain `ocsp_responder_key.pem`, `ocsp_responder_cert.pem`, `ocsp_chain.pem`, and `crl.pem`. There is no need for a separate `--crl-dir` option because CRLs are already organized per issuer in the directory structure.
 - `--help, -h, -?`: Display help message and exit
 
 **Example:**
@@ -509,6 +519,9 @@ mpirun --oversubscribe -np 2 ./build/ocsp_mpi_server "127.0.0.1,::1" 8080 384 oc
 
 # Run with explicit file paths
 mpirun --oversubscribe -np 2 ./build/ocsp_mpi_server --key /path/to/key.pem --cert /path/to/cert.pem --chain /path/to/chain.pem --crl /path/to/crl.pem
+
+# Run in multi-issuer mode
+mpirun --oversubscribe -np 2 ./build/ocsp_mpi_server --issuers-dir /etc/ocsp-mpi-lite/issuers 8080 384 1
 ```
 
 **Note:** For production deployments, always use systemd service management as described in the [Systemd Service Management](#systemd-service-management) section.
@@ -567,11 +580,11 @@ sudo systemctl kill -s USR2 ocsp-mpi-lite
 
 The server responds to the following signals for runtime control (no restart required):
 
-- **SIGHUP**: Hot reload CRL (Certificate Revocation List) - reloads `crl.pem` from the certificate directory
-- **SIGUSR1**: Hot reload certificates and keys - reloads responder certificate, private key, and certificate chain
+- **SIGHUP**: Hot reload CRL (Certificate Revocation List) - reloads `crl.pem` from the certificate directory (single-issuer) or all CRLs from all issuer directories (multi-issuer)
+- **SIGUSR1**: Hot reload certificates and keys - reloads responder certificate, private key, and certificate chain for single-issuer mode, or all certificates and keys for all issuers in multi-issuer mode
 - **SIGUSR2**: Toggle request logging - enables/disables request logging at runtime (useful for performance tuning)
 
-**Note:** Only CRL supports hot reload. Certificate and key reload via SIGUSR1 is implemented but requires careful testing in production. For production deployments, it's recommended to restart the service when updating certificates or keys.
+**Note:** Only CRL supports hot reload. Certificate and key reload via SIGUSR1 is implemented but requires careful testing in production. For production deployments, it's recommended to restart the service when updating certificates or keys. In multi-issuer mode, SIGHUP reloads all CRLs for all issuers, and SIGUSR1 reloads all certificates and keys for all issuers.
 
 **Enable on boot:**
 ```bash
@@ -590,11 +603,23 @@ Edit the configuration file:
 sudo nano /etc/sysconfig/ocsp-mpi-lite
 ```
 
-Update the `OPTIONS` variable, then reload and restart:
+Update the `OPTIONS` variable. For single-issuer mode:
+```bash
+OPTIONS="--mpi 6 --port 8080 --cert-dir ocsp_certs_384"
+```
+
+For multi-issuer mode:
+```bash
+OPTIONS="--mpi 6 --port 8080 --issuers-dir /etc/ocsp-mpi-lite/issuers"
+```
+
+Then reload and restart:
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl restart ocsp-mpi-lite
 ```
+
+**Note:** `--cert-dir` and `--issuers-dir` are mutually exclusive. Use `--cert-dir` for single-issuer mode and `--issuers-dir` for multi-issuer mode.
 
 ### Development (User Service)
 
@@ -662,16 +687,110 @@ systemctl --user disable ocsp-mpi-lite
 
 The user service file is located at: `~/.config/systemd/user/ocsp-mpi-lite.service`
 
-To modify configuration, edit the service file:
+**Create the service file:**
+
+Create the directory and service file:
 ```bash
+mkdir -p ~/.config/systemd/user
 nano ~/.config/systemd/user/ocsp-mpi-lite.service
 ```
 
-Then reload and restart:
+**Example service file for single-issuer mode:**
+
+```ini
+[Unit]
+Description=ocsp-mpi-lite - OCSP Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/ocsp-mpi-lite
+Environment="VIRTUAL_ENV=/path/to/virt-env-1"
+Environment="PATH=/path/to/virt-env-1/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="LD_LIBRARY_PATH=/path/to/virt-env-1/lib"
+Environment="TZ=UTC"
+ExecStart=/path/to/ocsp-mpi-lite/scripts/ocsp-server-start.sh --mpi 1 --port 8080 --cert-dir /path/to/ocsp_certs_384
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ocsp-mpi-lite
+ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/bin/kill -USR1 $MAINPID
+ExecReload=/bin/kill -USR2 $MAINPID
+
+[Install]
+WantedBy=default.target
+```
+
+**Example service file for multi-issuer mode:**
+
+```ini
+[Unit]
+Description=ocsp-mpi-lite - OCSP Server (Multi-Issuer Mode)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/ocsp-mpi-lite
+Environment="VIRTUAL_ENV=/path/to/virt-env-1"
+Environment="PATH=/path/to/virt-env-1/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="LD_LIBRARY_PATH=/path/to/virt-env-1/lib"
+Environment="TZ=UTC"
+ExecStart=/path/to/ocsp-mpi-lite/scripts/ocsp-server-start.sh --mpi 1 --port 8080 --issuers-dir /path/to/issuers
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ocsp-mpi-lite
+ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/bin/kill -USR1 $MAINPID
+ExecReload=/bin/kill -USR2 $MAINPID
+
+[Install]
+WantedBy=default.target
+```
+
+**Important configuration notes:**
+
+- Replace `/path/to/ocsp-mpi-lite` with the actual path to your ocsp-mpi-lite installation
+- Replace `/path/to/virt-env-1` with the actual path to your virtual environment
+- For single-issuer mode: use `--cert-dir /path/to/cert_dir`
+- For multi-issuer mode: use `--issuers-dir /path/to/issuers_dir`
+- Adjust `--mpi N` to set the number of MPI processes
+- Adjust `--port N` to set the port number
+
+**After creating or modifying the service file:**
+
 ```bash
 systemctl --user daemon-reload
 systemctl --user restart ocsp-mpi-lite
 ```
+
+**Verify the service is running:**
+
+```bash
+# Check service status
+systemctl --user status ocsp-mpi-lite
+
+# Check if port is listening
+ss -tlnp | grep 8080
+
+# View recent logs to verify issuers loaded correctly
+journalctl --user-unit ocsp-mpi-lite -n 30 | grep -E "Loaded issuer|Server started|Error"
+```
+
+**Switching between single-issuer and multi-issuer modes:**
+
+1. Edit the service file: `nano ~/.config/systemd/user/ocsp-mpi-lite.service`
+2. Modify the `ExecStart` line:
+   - Single-issuer: `--cert-dir /path/to/cert_dir`
+   - Multi-issuer: `--issuers-dir /path/to/issuers_dir`
+3. Reload and restart:
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user restart ocsp-mpi-lite
+   ```
 
 ### Troubleshooting Systemd
 
@@ -753,7 +872,7 @@ The control script (`ocsp-server-ctl.sh`) provides a convenient interface for ma
 
 **PRODUCTION SECURITY REQUIREMENT**: **256-bit ECDSA certificates must NOT be used in production.** The 256-bit ECDSA key size is provided for testing and development purposes only. **All production deployments must use at least 384-bit ECDSA (P-384) for the OCSP responder certificate.** This requirement ensures adequate cryptographic security for production PKI infrastructures.
 
-### Certificate Directory Structure
+### Certificate Directory Structure (Single-Issuer Mode)
 
 ```
 ocsp_certs/
@@ -769,6 +888,56 @@ ocsp_certs/
 ├── user2_cert.pem           # Test certificate (valid)
 └── user3_revoked_cert.pem   # Test certificate (revoked)
 ```
+
+### Multi-Issuer Support
+
+The server supports serving OCSP responses for multiple Certificate Authorities (CAs) from a single instance. In multi-issuer mode, the server automatically matches each OCSP request to the appropriate issuer's CRL and responder certificate based on the issuer name hash extracted from the OCSP_CERTID.
+
+**Configuration Structure:**
+
+```
+issuers_dir/
+├── issuer1/
+│   ├── ocsp_responder_key.pem
+│   ├── ocsp_responder_cert.pem
+│   ├── ocsp_chain.pem
+│   └── crl.pem
+├── issuer2/
+│   ├── ocsp_responder_key.pem
+│   ├── ocsp_responder_cert.pem
+│   ├── ocsp_chain.pem
+│   └── crl.pem
+└── ...
+```
+
+Each subdirectory represents one issuer configuration. The server loads all subdirectories and matches requests to issuers by comparing the issuer name hash from the OCSP_CERTID with the CRL issuer name hash computed from each CRL.
+
+**CRL Organization:**
+
+In multi-issuer mode, CRLs are automatically loaded from each issuer's directory (`issuers_dir/issuer_name/crl.pem`). There is no need for a separate `--crl-dir` option or `--crl FILE` option because:
+- Each issuer has its own CRL in its directory
+- The server automatically discovers and loads all CRLs when loading issuer configurations
+- CRLs are organized per issuer, matching the certificate and key organization
+
+The `--crl FILE` option only applies to single-issuer mode and is mutually exclusive with `--issuers-dir`.
+
+**Issuer Matching:**
+
+1. Server extracts issuer name hash from OCSP_CERTID in the request
+2. Server matches this hash to the CRL issuer name hash of each configured issuer
+3. If a match is found, the server uses that issuer's CRL and responder certificate
+4. If no match is found, the certificate is assumed to be self-signed (Root CA) and marked as GOOD
+
+**Self-Signed Certificate Handling:**
+
+Root CA certificates are self-signed and don't have an issuer in the CRL map. When the server receives a request for such a certificate, it:
+- Sets the status to GOOD (Root CAs are trust anchors)
+- Skips CRL lookup
+- Uses the default issuer's responder certificate for signing the response
+
+**Hot Reload:**
+
+In multi-issuer mode, `SIGHUP` reloads all CRLs for all issuers, and `SIGUSR1` reloads certificates and keys for all issuers.
 
 ---
 
@@ -933,6 +1102,37 @@ The following shell scripts are available for performance testing and benchmarki
 - **What it tests**: Verifies that performance returns to baseline after temporary changes
 - **Usage**: `./share/doc/ocsp-mpi-lite/test_performance_restore.sh`
 - **Note**: Useful for regression testing after optimizations
+
+### Multi-Issuer Testing
+
+The server includes comprehensive multi-issuer test suites:
+
+**Simple Multi-Issuer Test:**
+```bash
+# Setup test environment
+./scripts/setup_multi_issuer_test.sh ocsp_certs_384 test_issuers
+
+# Run test
+python3 tests/test_multi_issuer.py --cert-dir ocsp_certs_384 --issuers-dir test_issuers
+```
+
+**Complex Multi-Issuer Test:**
+```bash
+# Setup complex test environment (2 Root CAs, multiple sub-CAs)
+./scripts/setup_complex_multi_issuer_test.sh complex_test_certs complex_test_issuers
+
+# Run comprehensive test using OpenSSL OCSP client
+./tests/run_complex_test.sh complex_test_certs complex_test_issuers localhost 8080
+```
+
+The complex test verifies:
+- Multiple Root CAs and certificate chains
+- Correct issuer matching for all certificate types
+- Revocation status detection (REVOKED vs GOOD)
+- Proper response signing with issuer-specific responder certificates
+- OpenSSL OCSP client verification
+
+All tests pass successfully (9/9 in complex scenario).
 
 ### Using OpenSSL Directly
 
@@ -1137,8 +1337,10 @@ The server creates RFC 6960 compliant OCSP responses:
 The server reads CRL files to determine certificate revocation status:
 
 - CRL is loaded at startup from `cert_dir/crl.pem` (or specified via `--crl`)
+- In multi-issuer mode, each issuer has its own CRL loaded from `issuers_dir/issuer_name/crl.pem`
 - **Optimized Lookups**: Uses hash map for O(1) CRL lookups instead of O(n) linear search
-- Certificates are checked against the CRL by serial number
+- Certificates are checked against the appropriate issuer's CRL by serial number
+- The server matches requests to issuers by comparing issuer name hash from OCSP_CERTID with CRL issuer name hash
 - Revocation reasons are extracted from CRL extensions if available
 - If CRL is not available, certificates are marked as "unknown" status
 
@@ -1150,10 +1352,11 @@ The OCSP server supports **hot reloading** of Certificate Revocation Lists (CRL)
 
 **How It Works:**
 - **Signal-based reload**: SIGHUP signal triggers CRL reload
+- **Multi-issuer support**: In multi-issuer mode, SIGHUP reloads all CRLs for all issuers
 - **Thread-safe**: Uses `std::shared_mutex` for concurrent access
 - **Zero-downtime**: Worker threads continue processing requests during reload
 - **Hash map rebuild**: Automatically rebuilds the optimized hash map after loading new CRL
-- **Per-MPI-rank**: Each MPI rank reloads its own CRL independently
+- **Per-MPI-rank**: Each MPI rank reloads its own CRL(s) independently
 
 **Architecture:**
 

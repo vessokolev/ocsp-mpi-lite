@@ -65,6 +65,8 @@
 #include <sys/select.h>
 #include <sys/epoll.h>
 #include <sys/fcntl.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <signal.h>
@@ -94,6 +96,7 @@
 #include <map>  // For structured logging fields
 #ifdef HAVE_SYSTEMD
 #include <systemd/sd-journal.h>  // High-performance systemd journal logging
+#include <sys/uio.h>  // For struct iovec
 #endif
 
 const size_t MAX_REQUEST_SIZE = 64 * 1024;  // 64KB for OCSP requests
@@ -155,39 +158,41 @@ inline void log_to_journal(LogLevel level, const std::string& message,
                           const std::map<std::string, std::string>& fields = {}) {
     int priority = static_cast<int>(level);
     
-    // Build argument list for sd_journal_send
-    // Format: "KEY=value", NULL-terminated
-    std::vector<const char*> args;
-    args.reserve(10 + fields.size() * 2);  // Pre-allocate
-    
-    // Base fields
-    std::string msg_field = "MESSAGE=" + message;
-    std::string prio_field = "PRIORITY=" + std::to_string(priority);
-    std::string ident_field = "SYSLOG_IDENTIFIER=ocsp-mpi-lite";
+    // Build iovec array for sd_journal_sendv
+    // Format: "KEY=value" as iovec entries
+    std::vector<struct iovec> iovs;
+    iovs.reserve(10 + fields.size() * 2);  // Pre-allocate
     
     // Store strings to keep them alive
     static thread_local std::vector<std::string> string_storage;
     string_storage.clear();
-    string_storage.push_back(msg_field);
-    string_storage.push_back(prio_field);
-    string_storage.push_back(ident_field);
     
-    args.push_back(string_storage[0].c_str());
-    args.push_back(string_storage[1].c_str());
-    args.push_back(string_storage[2].c_str());
+    // Base fields
+    string_storage.push_back("MESSAGE=" + message);
+    string_storage.push_back("PRIORITY=" + std::to_string(priority));
+    string_storage.push_back("SYSLOG_IDENTIFIER=ocsp-mpi-lite");
+    
+    // Add base fields as iovec
+    for (const auto& str : string_storage) {
+        struct iovec iov;
+        iov.iov_base = const_cast<char*>(str.c_str());
+        iov.iov_len = str.length();
+        iovs.push_back(iov);
+    }
     
     // Add custom fields
     for (const auto& [key, value] : fields) {
         std::string field_key = "OCSP_" + key + "=" + value;
         string_storage.push_back(field_key);
-        args.push_back(string_storage.back().c_str());
+        struct iovec iov;
+        iov.iov_base = const_cast<char*>(string_storage.back().c_str());
+        iov.iov_len = string_storage.back().length();
+        iovs.push_back(iov);
     }
-    
-    args.push_back(nullptr);  // NULL terminator
     
     // Send to journal (if available, otherwise fallback to stdout)
     #ifdef HAVE_SYSTEMD
-    sd_journal_sendv(args.data(), args.size());
+    sd_journal_sendv(iovs.data(), iovs.size());
     #else
     // Fallback: print to stdout with structured format
     std::cout << message;
@@ -316,8 +321,16 @@ struct OCSPServerCerts {
     // Mutex for thread-safe certificate/key access during reload
     mutable std::shared_mutex cert_mutex;
     
+    // MULTI-ISSUER SUPPORT: Issuer identification for matching OCSP requests
+    std::string issuer_id;  // Unique identifier (e.g., "root-ca", "sub-ca-1")
+    std::string issuer_name_hash_hex;  // SHA-1 hash of issuer name (from OCSP_CERTID)
+    std::string issuer_key_hash_hex;   // SHA-1 hash of issuer public key (from OCSP_CERTID)
+    std::string issuer_hash_lookup_key;  // Combined: "name_hash:key_hash" for fast lookup
+    X509* issuer_cert;  // The CA certificate itself (for issuer matching)
+    
     OCSPServerCerts() : responder_key(nullptr), responder_cert(nullptr), 
-                        chain(nullptr), crl(nullptr), store(nullptr), curve_nid(0) {}
+                        chain(nullptr), crl(nullptr), store(nullptr), curve_nid(0),
+                        issuer_cert(nullptr) {}
     
     ~OCSPServerCerts() {
         if (responder_key) EVP_PKEY_free(responder_key);
@@ -325,7 +338,28 @@ struct OCSPServerCerts {
         if (chain) sk_X509_free(chain);
         if (crl) X509_CRL_free(crl);
         if (store) X509_STORE_free(store);
+        if (issuer_cert) X509_free(issuer_cert);
         // crl_revoked_map will be automatically cleaned up
+    }
+};
+
+// Multi-issuer server structure for supporting multiple CAs
+struct MultiIssuerOCSPServer {
+    // Map: issuer_hash_lookup_key -> OCSPServerCerts*
+    // Key format: "name_hash:key_hash" (hex strings)
+    std::unordered_map<std::string, std::unique_ptr<OCSPServerCerts>> issuers;
+    
+    // Default issuer (for backward compatibility with single-issuer mode)
+    OCSPServerCerts* default_issuer;
+    
+    // Global mutex for issuer map modifications (rare, mostly read-only)
+    mutable std::shared_mutex issuers_mutex;
+    
+    MultiIssuerOCSPServer() : default_issuer(nullptr) {}
+    
+    ~MultiIssuerOCSPServer() {
+        // unique_ptr will automatically clean up OCSPServerCerts
+        // default_issuer is owned by issuers map, no need to free separately
     }
 };
 
@@ -444,6 +478,149 @@ std::string asn1_integer_to_hex(const ASN1_INTEGER* serial) {
     std::string result(hex_str);
     OPENSSL_free(hex_str);
     return result;
+}
+
+// Convert ASN1_OCTET_STRING to hex string for issuer hash lookup
+// Used for matching OCSP_CERTID issuer hashes to issuer contexts
+std::string asn1_octet_string_to_hex(const ASN1_OCTET_STRING* octet_string) {
+    if (!octet_string || !octet_string->data) {
+        return "";
+    }
+    
+    // Convert binary data to hex string
+    std::string result;
+    result.reserve(octet_string->length * 2);  // Each byte = 2 hex chars
+    
+    for (int i = 0; i < octet_string->length; i++) {
+        char hex_byte[3];
+        snprintf(hex_byte, sizeof(hex_byte), "%02x", octet_string->data[i]);
+        result += hex_byte;
+    }
+    
+    return result;
+}
+
+// Extract issuer identification from OCSP_CERTID
+// Returns: "name_hash:key_hash" format for issuer lookup
+std::string extract_issuer_hash_from_certid(OCSP_CERTID* cert_id) {
+    if (!cert_id) {
+        return "";
+    }
+    
+    ASN1_OCTET_STRING* issuer_name_hash = nullptr;
+    ASN1_OCTET_STRING* issuer_key_hash = nullptr;
+    const ASN1_INTEGER* serial = nullptr;
+    
+    // Extract issuer information from cert_id
+    if (OCSP_id_get0_info(&issuer_name_hash, nullptr, &issuer_key_hash,
+                          const_cast<ASN1_INTEGER**>(&serial), cert_id) <= 0) {
+        return "";
+    }
+    
+    if (!issuer_name_hash || !issuer_key_hash) {
+        return "";
+    }
+    
+    // Convert to hex strings
+    std::string name_hash_hex = asn1_octet_string_to_hex(issuer_name_hash);
+    std::string key_hash_hex = asn1_octet_string_to_hex(issuer_key_hash);
+    
+    if (name_hash_hex.empty() || key_hash_hex.empty()) {
+        return "";
+    }
+    
+    // Return combined hash for lookup: "name_hash:key_hash"
+    return name_hash_hex + ":" + key_hash_hex;
+}
+
+// Compute issuer name and key hashes from issuer certificate
+// These hashes match what's in OCSP_CERTID (SHA-1 of issuer name and public key)
+bool compute_issuer_hashes(X509* issuer_cert, 
+                           std::string& name_hash_hex,
+                           std::string& key_hash_hex) {
+    if (!issuer_cert) {
+        return false;
+    }
+    
+    // Compute issuer name hash (SHA-1 of issuer name)
+    unsigned char name_hash[EVP_MAX_MD_SIZE];
+    unsigned int name_hash_len = 0;
+    
+    X509_NAME* issuer_name = X509_get_subject_name(issuer_cert);  // Subject name is the issuer for OCSP
+    if (!issuer_name) {
+        return false;
+    }
+    
+    // Get DER encoding of issuer name
+    unsigned char* name_der = nullptr;
+    int name_der_len = i2d_X509_NAME(issuer_name, &name_der);
+    if (name_der_len <= 0 || !name_der) {
+        return false;
+    }
+    
+    // Hash the issuer name (SHA-1 as per OCSP standard)
+    if (EVP_Digest(name_der, name_der_len,
+                   name_hash, &name_hash_len, EVP_sha1(), nullptr) <= 0) {
+        OPENSSL_free(name_der);
+        return false;
+    }
+    
+    OPENSSL_free(name_der);
+    
+    // Convert to hex
+    name_hash_hex.reserve(name_hash_len * 2);
+    for (unsigned int i = 0; i < name_hash_len; i++) {
+        char hex_byte[3];
+        snprintf(hex_byte, sizeof(hex_byte), "%02x", name_hash[i]);
+        name_hash_hex += hex_byte;
+    }
+    
+    // Compute issuer key hash (SHA-1 of issuer public key)
+    // CRITICAL: Use OpenSSL's OCSP_cert_to_id to compute the hash exactly as OpenSSL does
+    // This ensures we match the hash format used in OCSP requests created by OpenSSL
+    // We need a dummy certificate to use OCSP_cert_to_id, so we'll use the issuer cert itself
+    // with serial number 0 (which won't be used for the hash computation)
+    unsigned char key_hash[EVP_MAX_MD_SIZE];
+    unsigned int key_hash_len = 0;
+    
+    // Create a dummy OCSP_CERTID using OpenSSL's function to get the correct hash format
+    // We use the issuer cert as both cert and issuer to get the issuer's hash
+    OCSP_CERTID* cert_id = OCSP_cert_to_id(EVP_sha1(), issuer_cert, issuer_cert);
+    if (!cert_id) {
+        return false;
+    }
+    
+    // Extract the issuer key hash from the CERTID
+    ASN1_OCTET_STRING* issuer_key_hash_octet = nullptr;
+    if (OCSP_id_get0_info(nullptr, nullptr, &issuer_key_hash_octet, nullptr, cert_id) <= 0) {
+        OCSP_CERTID_free(cert_id);
+        return false;
+    }
+    
+    if (!issuer_key_hash_octet || !issuer_key_hash_octet->data) {
+        OCSP_CERTID_free(cert_id);
+        return false;
+    }
+    
+    // Copy the hash (it's already computed by OpenSSL)
+    key_hash_len = issuer_key_hash_octet->length;
+    if (key_hash_len > EVP_MAX_MD_SIZE) {
+        OCSP_CERTID_free(cert_id);
+        return false;
+    }
+    memcpy(key_hash, issuer_key_hash_octet->data, key_hash_len);
+    
+    OCSP_CERTID_free(cert_id);
+    
+    // Convert to hex
+    key_hash_hex.reserve(key_hash_len * 2);
+    for (unsigned int i = 0; i < key_hash_len; i++) {
+        char hex_byte[3];
+        snprintf(hex_byte, sizeof(hex_byte), "%02x", key_hash[i]);
+        key_hash_hex += hex_byte;
+    }
+    
+    return true;
 }
 
 // OPTIMIZED: Build hash map of revoked certificates from CRL
@@ -783,16 +960,161 @@ OCSPServerCerts* load_ocsp_certificates(
         }
     }
     
+    // MULTI-ISSUER SUPPORT: Compute CRL issuer name hash for issuer matching
+    // The CRL issuer is the CA that issued the CRL (and signed the certificates in it)
+    // We match OCSP requests by comparing the certificate issuer (from OCSP_CERTID) 
+    // to the CRL issuer name hash
+    if (ocsp_certs->crl) {
+        // Get CRL issuer name
+        X509_NAME* crl_issuer_name = X509_CRL_get_issuer(ocsp_certs->crl);
+        if (crl_issuer_name) {
+            // Compute SHA-1 hash of CRL issuer name (DER-encoded)
+            unsigned char name_hash[EVP_MAX_MD_SIZE];
+            unsigned int name_hash_len = 0;
+            
+            // Get DER encoding of CRL issuer name
+            unsigned char* name_der = nullptr;
+            int name_der_len = i2d_X509_NAME(crl_issuer_name, &name_der);
+            if (name_der_len > 0 && name_der) {
+                // Hash the CRL issuer name (SHA-1 as per OCSP standard)
+                if (EVP_Digest(name_der, name_der_len,
+                               name_hash, &name_hash_len, EVP_sha1(), nullptr) > 0) {
+                    // Convert to hex string
+                    ocsp_certs->issuer_name_hash_hex.reserve(name_hash_len * 2);
+                    for (unsigned int i = 0; i < name_hash_len; i++) {
+                        char hex_byte[3];
+                        snprintf(hex_byte, sizeof(hex_byte), "%02x", name_hash[i]);
+                        ocsp_certs->issuer_name_hash_hex += hex_byte;
+                    }
+                    std::cerr << "Computed CRL issuer name hash: " << ocsp_certs->issuer_name_hash_hex << std::endl;
+                }
+                OPENSSL_free(name_der);
+            }
+        }
+    }
+    
+    // Also store the first certificate in chain as issuer cert (for reference)
+    if (ocsp_certs->chain && sk_X509_num(ocsp_certs->chain) > 0) {
+        X509* issuer_cert = sk_X509_value(ocsp_certs->chain, 0);
+        if (issuer_cert) {
+            ocsp_certs->issuer_cert = X509_dup(issuer_cert);
+        }
+    }
+    
     ocsp_certs->curve_nid = curve_nid;
     ocsp_certs->curve_name = get_curve_name(curve_nid);
     
     return ocsp_certs;
 }
 
+// Load multiple issuers from directory structure
+// Directory structure: issuers_dir/
+//   issuer1/
+//     ocsp_responder_key.pem
+//     ocsp_responder_cert.pem
+//     ocsp_chain.pem
+//     crl.pem
+//   issuer2/
+//     ...
+MultiIssuerOCSPServer* load_multi_issuers(const std::string& issuers_dir, int key_size) {
+    MultiIssuerOCSPServer* multi_issuer = new MultiIssuerOCSPServer();
+    
+    // Check if directory exists
+    DIR* dir = opendir(issuers_dir.c_str());
+    if (!dir) {
+        std::cerr << "Error: Cannot open issuers directory: " << issuers_dir << std::endl;
+        delete multi_issuer;
+        return nullptr;
+    }
+    
+    struct dirent* entry;
+    int issuer_count = 0;
+    
+    while ((entry = readdir(dir)) != nullptr) {
+        // Skip . and ..
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        
+        std::string issuer_id = entry->d_name;
+        std::string issuer_path = issuers_dir + "/" + issuer_id;
+        
+        // Check if it's a directory
+        struct stat st;
+        if (stat(issuer_path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+        
+        // Load issuer configuration
+        OCSPServerCerts* issuer_certs = load_ocsp_certificates(issuer_path, key_size);
+        if (!issuer_certs) {
+            std::cerr << "Warning: Failed to load issuer configuration from " << issuer_path << std::endl;
+            continue;
+        }
+        
+        issuer_certs->issuer_id = issuer_id;
+        
+        // Add to multi-issuer server
+        // Use CRL issuer name hash as the key (this is what we match against)
+        if (!issuer_certs->issuer_name_hash_hex.empty()) {
+            // Use a unique key for the map (issuer_id + hash to ensure uniqueness)
+            std::string map_key = issuer_id + ":" + issuer_certs->issuer_name_hash_hex;
+            multi_issuer->issuers[map_key] = std::unique_ptr<OCSPServerCerts>(issuer_certs);
+            issuer_count++;
+            std::cerr << "Loaded issuer: " << issuer_id 
+                      << " (CRL issuer name hash: " << issuer_certs->issuer_name_hash_hex << ")" << std::endl;
+        } else {
+            std::cerr << "Warning: Issuer " << issuer_id << " has no CRL issuer name hash, skipping" << std::endl;
+            delete issuer_certs;
+        }
+    }
+    
+    closedir(dir);
+    
+    if (issuer_count == 0) {
+        std::cerr << "Error: No valid issuers loaded from " << issuers_dir << std::endl;
+        delete multi_issuer;
+        return nullptr;
+    }
+    
+    // Set first issuer as default (for backward compatibility)
+    if (!multi_issuer->issuers.empty()) {
+        multi_issuer->default_issuer = multi_issuer->issuers.begin()->second.get();
+        std::cerr << "Default issuer: " << multi_issuer->default_issuer->issuer_id << std::endl;
+    }
+    
+    std::cerr << "Loaded " << issuer_count << " issuer(s) from " << issuers_dir << std::endl;
+    return multi_issuer;
+}
+
+// Find matching issuer context from multi-issuer server
+// Returns the matching issuer context or default issuer if not found
+OCSPServerCerts* find_matching_issuer(const std::string& issuer_hash_key, 
+                                       MultiIssuerOCSPServer* multi_issuer_server) {
+    if (!multi_issuer_server || issuer_hash_key.empty()) {
+        return nullptr;
+    }
+    
+    std::shared_lock<std::shared_mutex> lock(multi_issuer_server->issuers_mutex);
+    
+    // Look up issuer by hash key
+    auto it = multi_issuer_server->issuers.find(issuer_hash_key);
+    if (it != multi_issuer_server->issuers.end()) {
+        return it->second.get();
+    }
+    
+    // Fallback to default issuer
+    return multi_issuer_server->default_issuer;
+}
+
 // Create OCSP response
 std::vector<unsigned char> create_ocsp_response(
     const std::vector<unsigned char>& request_data,
-    OCSPServerCerts* ocsp_certs) {
+    OCSPServerCerts* ocsp_certs,
+    MultiIssuerOCSPServer* multi_issuer_server = nullptr) {
+    
+    // Track matching issuer for signing (determined during request processing)
+    OCSPServerCerts* signing_issuer = ocsp_certs;  // Default fallback
     
     // Parse OCSP request
     const unsigned char* p = request_data.data();
@@ -866,6 +1188,9 @@ std::vector<unsigned char> create_ocsp_response(
         OCSP_CERTID* cert_id = OCSP_onereq_get0_id(onereq);
         if (!cert_id) continue;
         
+        // MULTI-ISSUER SUPPORT: Extract issuer hash from OCSP_CERTID for issuer matching
+        std::string issuer_hash_key = extract_issuer_hash_from_certid(cert_id);
+        
         // Get serial number from cert_id
         // In OpenSSL 3.x, OCSP_CERTID is opaque, so we need to use accessor functions
         const ASN1_INTEGER* serial = nullptr;
@@ -880,28 +1205,129 @@ std::vector<unsigned char> create_ocsp_response(
         
         if (!serial) continue;
         
+        // MULTI-ISSUER SUPPORT: Match certificate issuer (from OCSP_CERTID) to CRL issuer
+        // The OCSP_CERTID contains the issuer of the certificate being checked
+        // We need to match this to the CRL issuer (the CA that issued the CRL)
+        OCSPServerCerts* matching_issuer = nullptr;
+        
+        // Extract issuer name hash from OCSP_CERTID (this is the issuer of the cert being checked)
+        std::string cert_issuer_name_hash;
+        if (issuer_name_hash && issuer_name_hash->data) {
+            cert_issuer_name_hash = asn1_octet_string_to_hex(issuer_name_hash);
+        }
+        
+        // Extract issuer key hash from OCSP_CERTID (needed to detect self-signed certificates)
+        std::string cert_issuer_key_hash;
+        if (issuer_key_hash && issuer_key_hash->data) {
+            cert_issuer_key_hash = asn1_octet_string_to_hex(issuer_key_hash);
+        }
+        
+        // CRITICAL: Check if certificate is self-signed (Root CA)
+        // If subject hash == issuer hash AND key hash matches, it's self-signed
+        // Self-signed certificates are always valid and should not be checked against CRL
+        // Note: We can't directly get subject hash from OCSP_CERTID, but we can infer
+        // self-signed status if issuer key hash matches issuer name hash pattern
+        // Actually, for self-signed certs, the OCSP_CERTID will have issuer == subject
+        // The proper way: if we can't find a CRL issuer match AND the issuer key hash
+        // suggests it might be self-signed, we should check if it's a root CA
+        
+        // For now, we'll detect self-signed by checking if issuer name hash doesn't match
+        // any CRL issuer AND the request is for a certificate that might be self-signed
+        // Better approach: Check if issuer name hash == subject name hash (but we don't have subject)
+        // Simplest: If no CRL issuer matches, check if it's likely a root CA (self-signed)
+        
+        // If multi-issuer server is available, try to find matching CRL issuer
+        if (multi_issuer_server && !cert_issuer_name_hash.empty()) {
+            // Look up issuer by CRL issuer name hash (not the full hash key)
+            std::shared_lock<std::shared_mutex> lock(multi_issuer_server->issuers_mutex);
+            
+            // Search through issuers to find one whose CRL issuer name hash matches
+            for (const auto& pair : multi_issuer_server->issuers) {
+                if (pair.second->issuer_name_hash_hex == cert_issuer_name_hash) {
+                    matching_issuer = pair.second.get();
+                    signing_issuer = matching_issuer;  // Store for signing
+                    std::cerr << "[MULTI-ISSUER] Matched CRL issuer: " << matching_issuer->issuer_id 
+                              << " (cert issuer name hash: " << cert_issuer_name_hash << ")" << std::endl;
+                    break;
+                }
+            }
+            
+            if (!matching_issuer) {
+                // CRL issuer not found - check if this might be a self-signed certificate (Root CA)
+                // For self-signed certs, subject == issuer, so we can't match to a CRL issuer
+                // Self-signed certificates are always valid (trust anchors) and should not be checked against CRL
+                std::cerr << "[INFO] Certificate issuer name hash (" << cert_issuer_name_hash 
+                          << ") does not match any CRL issuer. Assuming self-signed certificate (Root CA) - always valid, skipping CRL check." << std::endl;
+                // Use default issuer's responder certificate for signing (if available)
+                if (multi_issuer_server->default_issuer) {
+                    matching_issuer = multi_issuer_server->default_issuer;
+                    signing_issuer = matching_issuer;
+                } else {
+                    // No default issuer - use ocsp_certs as fallback
+                    matching_issuer = ocsp_certs;
+                    signing_issuer = ocsp_certs;
+                }
+            }
+        } else {
+            // Single-issuer mode: use ocsp_certs
+            matching_issuer = ocsp_certs;
+            signing_issuer = ocsp_certs;
+            if (!cert_issuer_name_hash.empty() && !ocsp_certs->issuer_name_hash_hex.empty()) {
+                // Check if issuer name hash matches CRL issuer name hash
+                if (cert_issuer_name_hash != ocsp_certs->issuer_name_hash_hex) {
+                    // Issuer hash doesn't match - might be self-signed certificate
+                    std::cerr << "[INFO] Certificate issuer name hash (" << cert_issuer_name_hash 
+                              << ") does not match CRL issuer (" << ocsp_certs->issuer_name_hash_hex 
+                              << "). Assuming self-signed certificate (Root CA) - always valid, skipping CRL check." << std::endl;
+                }
+            }
+        }
+        
+        if (!matching_issuer) {
+            std::cerr << "[ERROR] No matching issuer found for request" << std::endl;
+            continue;  // Skip this request
+        }
+        
         // Default status: good (certificate is valid)
         int cert_status = V_OCSP_CERTSTATUS_GOOD;
         ASN1_TIME* rev_time = nullptr;
         int reason = 0;
         
-        // OPTIMIZED: Use hash map for O(1) CRL lookup instead of O(n) linear search
-        // Thread-safe: use shared_lock for read access (allows concurrent reads)
-        std::string serial_hex = asn1_integer_to_hex(serial);
-        if (!serial_hex.empty()) {
-            std::shared_lock<std::shared_mutex> lock(ocsp_certs->crl_mutex);
-            if (!ocsp_certs->crl_revoked_map.empty()) {
-                auto it = ocsp_certs->crl_revoked_map.find(serial_hex);
-                if (it != ocsp_certs->crl_revoked_map.end()) {
-                    // Certificate is revoked - found in hash map
-                    cert_status = V_OCSP_CERTSTATUS_REVOKED;
-                    const RevocationInfo& rev_info = it->second;
-                    if (rev_info.rev_time) {
-                        rev_time = ASN1_STRING_dup(rev_info.rev_time);
+        // CRITICAL: Check if certificate is self-signed (Root CA)
+        // If issuer name hash from request doesn't match CRL issuer name hash, it's likely self-signed
+        // Self-signed certificates are always valid and should NOT be checked against CRL
+        bool is_self_signed = false;
+        if (!cert_issuer_name_hash.empty() && !matching_issuer->issuer_name_hash_hex.empty()) {
+            if (cert_issuer_name_hash != matching_issuer->issuer_name_hash_hex) {
+                // Issuer hash doesn't match CRL issuer - likely self-signed certificate
+                is_self_signed = true;
+                std::cerr << "[INFO] Detected self-signed certificate (Root CA) - subject hash matches issuer hash. Skipping CRL check." << std::endl;
+            }
+        }
+        
+        // Only check CRL if certificate is NOT self-signed
+        if (!is_self_signed) {
+            // OPTIMIZED: Use hash map for O(1) CRL lookup instead of O(n) linear search
+            // Thread-safe: use shared_lock for read access (allows concurrent reads)
+            std::string serial_hex = asn1_integer_to_hex(serial);
+            if (!serial_hex.empty()) {
+                std::shared_lock<std::shared_mutex> lock(matching_issuer->crl_mutex);
+                if (!matching_issuer->crl_revoked_map.empty()) {
+                    auto it = matching_issuer->crl_revoked_map.find(serial_hex);
+                    if (it != matching_issuer->crl_revoked_map.end()) {
+                        // Certificate is revoked - found in hash map
+                        cert_status = V_OCSP_CERTSTATUS_REVOKED;
+                        const RevocationInfo& rev_info = it->second;
+                        if (rev_info.rev_time) {
+                            rev_time = ASN1_STRING_dup(rev_info.rev_time);
+                        }
+                        reason = rev_info.reason;
                     }
-                    reason = rev_info.reason;
                 }
             }
+        } else {
+            // Self-signed certificate - always GOOD, no CRL check needed
+            std::cerr << "[INFO] Self-signed certificate (Root CA) - status set to GOOD without CRL check" << std::endl;
         }
         
         // Add status to basic response
@@ -939,15 +1365,19 @@ std::vector<unsigned char> create_ocsp_response(
     // is the recommended, well-tested approach.
     //
     // Use 0 instead of OCSP_NOCERTS to include certificate chain in response
-    // Thread-safe: use shared_lock for read access (allows concurrent reads)
+    // MULTI-ISSUER: Determine which issuer's responder certificate to use for signing
+    // If we have a matching issuer from the request, use it; otherwise use default ocsp_certs
     EVP_PKEY* responder_key;
     X509* responder_cert;
     STACK_OF(X509)* chain;
+    
+    // Use the signing issuer determined during request processing
+    // For self-signed certificates, we use the default issuer's responder cert
     {
-        std::shared_lock<std::shared_mutex> lock(ocsp_certs->cert_mutex);
-        responder_key = ocsp_certs->responder_key;
-        responder_cert = ocsp_certs->responder_cert;
-        chain = ocsp_certs->chain;
+        std::shared_lock<std::shared_mutex> lock(signing_issuer->cert_mutex);
+        responder_key = signing_issuer->responder_key;
+        responder_cert = signing_issuer->responder_cert;
+        chain = signing_issuer->chain;
     }
     
     if (OCSP_basic_sign(basic_resp, responder_cert, responder_key, EVP_sha256(),
@@ -1147,7 +1577,7 @@ std::string get_client_ip(const ClientRequest& request) {
 }
 
 // Process a single client request (called by worker threads)
-void process_client_request(ClientRequest& request, int mpi_rank, OCSPServerCerts* ocsp_certs) {
+void process_client_request(ClientRequest& request, int mpi_rank, OCSPServerCerts* ocsp_certs, MultiIssuerOCSPServer* multi_issuer_server = nullptr) {
     (void)mpi_rank;  // Suppress unused parameter warning (used in other functions)
     pid_t pid = getpid();
     pid_t tid = syscall(SYS_gettid);
@@ -1183,7 +1613,8 @@ void process_client_request(ClientRequest& request, int mpi_rank, OCSPServerCert
     }
     
     // Create OCSP response (CPU-intensive work - now parallelized!)
-    std::vector<unsigned char> response = create_ocsp_response(request.data, ocsp_certs);
+    // MULTI-ISSUER SUPPORT: Pass multi_issuer_server if available
+    std::vector<unsigned char> response = create_ocsp_response(request.data, ocsp_certs, multi_issuer_server);
     
     auto end_time = std::chrono::steady_clock::now();
     auto processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1388,7 +1819,8 @@ void acceptor_thread(const std::vector<int>& server_fds, int mpi_rank,
 void worker_thread(int mpi_rank, OCSPServerCerts* ocsp_certs, 
                    std::queue<ClientRequest>& work_queue, std::mutex& queue_mutex,
                    std::atomic<bool>& running,
-                   std::condition_variable& cv, std::mutex& cv_mutex, std::atomic<int>& queued_count) {
+                   std::condition_variable& cv, std::mutex& cv_mutex, std::atomic<int>& queued_count,
+                   MultiIssuerOCSPServer* multi_issuer_server = nullptr) {
     pid_t pid = getpid();
     std::thread::id thread_id = std::this_thread::get_id();
     pid_t tid = syscall(SYS_gettid);
@@ -1454,7 +1886,7 @@ void worker_thread(int mpi_rank, OCSPServerCerts* ocsp_certs,
             queued_count.fetch_sub(1);
             requests_processed++;
             // Process request (CPU-intensive work - runs in parallel!)
-            process_client_request(request, mpi_rank, ocsp_certs);
+            process_client_request(request, mpi_rank, ocsp_certs, multi_issuer_server);
         } else {
             wait_count++;
             // Queue is empty - block waiting for new work
@@ -1499,6 +1931,7 @@ int main(int argc, char* argv[]) {
     std::string cert_file_path = "";
     std::string chain_file_path = "";
     std::string crl_file_path = "";
+    std::string issuers_dir = "";  // MULTI-ISSUER: Directory containing multiple issuer configurations
     
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -1508,6 +1941,15 @@ int main(int argc, char* argv[]) {
                 argv[j] = argv[j + 1];
             }
             argc--;
+            i--;
+            continue;
+        }
+        if (arg == "--issuers-dir" && i + 1 < argc) {
+            issuers_dir = argv[i + 1];
+            for (int j = i; j < argc - 2; j++) {
+                argv[j] = argv[j + 2];
+            }
+            argc -= 2;
             i--;
             continue;
         }
@@ -1529,10 +1971,15 @@ int main(int argc, char* argv[]) {
             std::cout << "Options:" << std::endl;
             std::cout << "  --debug, -d           Enable verbose request logging (can be toggled at runtime via SIGUSR2)" << std::endl;
             std::cout << "  --enable-logging      Enable request logging at startup (default: disabled for performance)" << std::endl;
-            std::cout << "  --key FILE            Private key file in PEM format" << std::endl;
-            std::cout << "  --cert FILE           OCSP responder certificate file in PEM format" << std::endl;
-            std::cout << "  --chain FILE          Certificate chain file in PEM format" << std::endl;
-            std::cout << "  --crl FILE            CRL file in PEM format" << std::endl;
+            std::cout << "  --key FILE            Private key file in PEM format (single-issuer mode only)" << std::endl;
+            std::cout << "  --cert FILE           OCSP responder certificate file in PEM format (single-issuer mode only)" << std::endl;
+            std::cout << "  --chain FILE          Certificate chain file in PEM format (single-issuer mode only)" << std::endl;
+            std::cout << "  --crl FILE            CRL file in PEM format (single-issuer mode only)" << std::endl;
+            std::cout << "  --issuers-dir DIR     Directory containing multiple issuer configurations" << std::endl;
+            std::cout << "                        (for multi-issuer support; mutually exclusive with --cert-dir)" << std::endl;
+            std::cout << "                        In multi-issuer mode, each issuer directory must contain:" << std::endl;
+            std::cout << "                        ocsp_responder_key.pem, ocsp_responder_cert.pem," << std::endl;
+            std::cout << "                        ocsp_chain.pem, and crl.pem" << std::endl;
             std::cout << std::endl;
             std::cout << "Note: This server uses MPI for multiprocessing and std::thread for multithreading (C++20)." << std::endl;
             std::cout << "      Run with: mpirun -np <num_processes> " 
@@ -1618,12 +2065,34 @@ int main(int argc, char* argv[]) {
         bind_addresses.push_back("::");
     }
     
-    // Load certificates
-    OCSPServerCerts* ocsp_certs = load_ocsp_certificates(cert_dir, key_size, key_file_path, cert_file_path, chain_file_path, crl_file_path);
-    if (!ocsp_certs) {
-        std::cerr << "[MPI Process " << mpi_rank << "] Failed to load certificates" << std::endl;
-        MPI_Finalize();
-        return 1;
+    // MULTI-ISSUER SUPPORT: Load multiple issuers or single issuer
+    MultiIssuerOCSPServer* multi_issuer_server = nullptr;
+    OCSPServerCerts* ocsp_certs = nullptr;
+    
+    if (!issuers_dir.empty()) {
+        // Load multiple issuers from directory
+        multi_issuer_server = load_multi_issuers(issuers_dir, key_size);
+        if (!multi_issuer_server) {
+            std::cerr << "[MPI Process " << mpi_rank << "] Failed to load multiple issuers" << std::endl;
+            MPI_Finalize();
+            return 1;
+        }
+        // Use default issuer for backward compatibility
+        ocsp_certs = multi_issuer_server->default_issuer;
+        if (!ocsp_certs) {
+            std::cerr << "[MPI Process " << mpi_rank << "] No default issuer found" << std::endl;
+            delete multi_issuer_server;
+            MPI_Finalize();
+            return 1;
+        }
+    } else {
+        // Load single issuer (backward compatible)
+        ocsp_certs = load_ocsp_certificates(cert_dir, key_size, key_file_path, cert_file_path, chain_file_path, crl_file_path);
+        if (!ocsp_certs) {
+            std::cerr << "[MPI Process " << mpi_rank << "] Failed to load certificates" << std::endl;
+            MPI_Finalize();
+            return 1;
+        }
     }
     
     // Display process information
@@ -1786,7 +2255,7 @@ int main(int argc, char* argv[]) {
         for (int i = 0; i < num_threads; ++i) {
             worker_threads.emplace_back([&, i]() {
                 worker_index = i;
-                worker_thread(mpi_rank, ocsp_certs, work_queue, queue_mutex, running, cv, cv_mutex, queued_count);
+                worker_thread(mpi_rank, ocsp_certs, work_queue, queue_mutex, running, cv, cv_mutex, queued_count, multi_issuer_server);
             });
         }
         

@@ -64,3 +64,9 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
+# Documentation (not for git)
+MULTI_ISSUER.md
+
+# Debug/bin directories
+bin/
+

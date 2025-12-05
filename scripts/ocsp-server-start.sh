@@ -16,7 +16,8 @@ export LD_LIBRARY_PATH=$VIRTUAL_ENV/lib:$LD_LIBRARY_PATH
 MPI_PROCESSES=${MPI_PROCESSES:-1}
 PORT=${PORT:-8080}
 KEY_SIZE=${KEY_SIZE:-256}
-CERT_DIR=${CERT_DIR:-ocsp_certs_256}
+CERT_DIR=${CERT_DIR:-}
+ISSUERS_DIR=${ISSUERS_DIR:-}
 
 # Check if logging should be enabled (from config file)
 SERVER_OPTS=()  # Array to collect server options (--enable-logging, etc.)
@@ -48,6 +49,10 @@ while [[ $# -gt 0 ]]; do
             CERT_DIR="$2"
             shift 2
             ;;
+        --issuers-dir)
+            ISSUERS_DIR="$2"
+            shift 2
+            ;;
         --enable-logging|--debug|-d)
             # Pass through to server executable
             SERVER_OPTS+=("$1")
@@ -60,7 +65,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --mpi N          Number of MPI processes (default: 1)"
             echo "  --port N          Port number (default: 8080)"
             echo "  --key-size N      ECDSA key size: 256, 384, or 521 (default: 256)"
-            echo "  --cert-dir DIR    Certificate directory (default: ocsp_certs_256)"
+            echo "  --cert-dir DIR    Certificate directory for single-issuer mode (mutually exclusive with --issuers-dir)"
+            echo "  --issuers-dir DIR Directory containing multiple issuer configurations (mutually exclusive with --cert-dir)"
             echo "  --enable-logging  Enable request logging"
             echo "  --debug, -d       Enable verbose debug logging"
             echo "  --help, -h        Show this help message"
@@ -83,20 +89,50 @@ if [[ ! -f "$PROJECT_ROOT/build/ocsp_mpi_server" ]]; then
     exit 1
 fi
 
-# Check if certificate directory exists
-if [[ ! -d "$PROJECT_ROOT/$CERT_DIR" ]]; then
+# Validate that either --cert-dir or --issuers-dir is provided, but not both
+if [[ -n "$CERT_DIR" && -n "$ISSUERS_DIR" ]]; then
+    echo "ERROR: --cert-dir and --issuers-dir are mutually exclusive"
+    exit 1
+fi
+
+if [[ -z "$CERT_DIR" && -z "$ISSUERS_DIR" ]]; then
+    # If neither is provided, default to single-issuer mode for backward compatibility
+    CERT_DIR="ocsp_certs_256"
+    echo "WARNING: Neither --cert-dir nor --issuers-dir provided, defaulting to --cert-dir $CERT_DIR"
+fi
+
+# Check if certificate directory or issuers directory exists
+if [[ -n "$CERT_DIR" && ! -d "$PROJECT_ROOT/$CERT_DIR" ]]; then
     echo "ERROR: Certificate directory not found: $PROJECT_ROOT/$CERT_DIR"
     exit 1
+fi
+
+if [[ -n "$ISSUERS_DIR" ]]; then
+    # Check if issuers directory is absolute or relative
+    if [[ "$ISSUERS_DIR" = /* ]]; then
+        ISSUERS_DIR_ABS="$ISSUERS_DIR"
+    else
+        ISSUERS_DIR_ABS="$PROJECT_ROOT/$ISSUERS_DIR"
+    fi
+    if [[ ! -d "$ISSUERS_DIR_ABS" ]]; then
+        echo "ERROR: Issuers directory not found: $ISSUERS_DIR_ABS"
+        exit 1
+    fi
 fi
 
 echo "Starting OCSP Server:"
 echo "  MPI Processes: $MPI_PROCESSES"
 echo "  Port: $PORT"
 echo "  Key Size: $KEY_SIZE"
-echo "  Cert Dir: $CERT_DIR"
+if [[ -n "$CERT_DIR" ]]; then
+    echo "  Cert Dir: $CERT_DIR"
+else
+    echo "  Issuers Dir: $ISSUERS_DIR"
+fi
 echo ""
 
 # DEBUG: Save options to file for inspection
+mkdir -p "$PROJECT_ROOT/bin"
 DEBUG_FILE="$PROJECT_ROOT/bin/debug_options.txt"
 {
     echo "=== OCSP Server Start Script Debug ==="
@@ -121,7 +157,14 @@ DEBUG_FILE="$PROJECT_ROOT/bin/debug_options.txt"
     done
     echo ""
     echo "Final command that will be executed:"
-    if [[ -n "$KEY_SIZE" && "$KEY_SIZE" != "256" ]]; then
+    if [[ -n "$ISSUERS_DIR" ]]; then
+        if [[ "$ISSUERS_DIR" = /* ]]; then
+            ISSUERS_DIR_ARG="$ISSUERS_DIR"
+        else
+            ISSUERS_DIR_ARG="$PROJECT_ROOT/$ISSUERS_DIR"
+        fi
+        echo "  mpirun --oversubscribe -np $MPI_PROCESSES $PROJECT_ROOT/build/ocsp_mpi_server ${SERVER_OPTS[@]} --issuers-dir \"$ISSUERS_DIR_ARG\" $PORT $KEY_SIZE 1"
+    elif [[ -n "$KEY_SIZE" && "$KEY_SIZE" != "256" ]]; then
         echo "  mpirun --oversubscribe -np $MPI_PROCESSES $PROJECT_ROOT/build/ocsp_mpi_server ${SERVER_OPTS[@]} $PORT $KEY_SIZE $CERT_DIR 1"
     else
         echo "  mpirun --oversubscribe -np $MPI_PROCESSES $PROJECT_ROOT/build/ocsp_mpi_server ${SERVER_OPTS[@]} $PORT $CERT_DIR 1"
@@ -135,10 +178,23 @@ DEBUG_FILE="$PROJECT_ROOT/bin/debug_options.txt"
 # Only pass key_size if explicitly provided
 # Note: Server uses 1 worker thread per MPI process (std::thread)
 # Pass through server options (--enable-logging, --debug, etc.)
-if [[ -n "$KEY_SIZE" && "$KEY_SIZE" != "256" ]]; then
+if [[ -n "$ISSUERS_DIR" ]]; then
+    # Multi-issuer mode: use --issuers-dir
+    if [[ "$ISSUERS_DIR" = /* ]]; then
+        ISSUERS_DIR_ARG="$ISSUERS_DIR"
+    else
+        ISSUERS_DIR_ARG="$PROJECT_ROOT/$ISSUERS_DIR"
+    fi
+    if [[ -n "$KEY_SIZE" && "$KEY_SIZE" != "256" ]]; then
+        exec mpirun --oversubscribe -np "$MPI_PROCESSES" "$PROJECT_ROOT/build/ocsp_mpi_server" "${SERVER_OPTS[@]}" --issuers-dir "$ISSUERS_DIR_ARG" "$PORT" "$KEY_SIZE" "1"
+    else
+        exec mpirun --oversubscribe -np "$MPI_PROCESSES" "$PROJECT_ROOT/build/ocsp_mpi_server" "${SERVER_OPTS[@]}" --issuers-dir "$ISSUERS_DIR_ARG" "$PORT" "384" "1"
+    fi
+elif [[ -n "$KEY_SIZE" && "$KEY_SIZE" != "256" ]]; then
+    # Single-issuer mode with explicit key size
     exec mpirun --oversubscribe -np "$MPI_PROCESSES" "$PROJECT_ROOT/build/ocsp_mpi_server" "${SERVER_OPTS[@]}" "$PORT" "$KEY_SIZE" "$CERT_DIR" "1"
 else
-    # Omit key_size - server will auto-detect from certificate
+    # Single-issuer mode: omit key_size - server will auto-detect from certificate
     exec mpirun --oversubscribe -np "$MPI_PROCESSES" "$PROJECT_ROOT/build/ocsp_mpi_server" "${SERVER_OPTS[@]}" "$PORT" "$CERT_DIR" "1"
 fi
 
