@@ -1,0 +1,66 @@
+# Build directories
+build/
+build_*/
+build-*/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.cmake
+!CMakeLists.txt
+
+# Compiled binaries
+ocsp_mpi_server
+ocsp_server
+*.o
+*.a
+*.so
+*.dylib
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Test artifacts
+*.der
+ocsp_req.der
+ocsp_resp.der
+*.pem.backup
+
+# Certificate directories (generated)
+ocsp_certs/
+ocsp_certs_*/
+ocsp_certs_256/
+ocsp_certs_384/
+ocsp_certs_521/
+
+# Logs
+*.log
+ocsp_server.log
+
+# Performance data
+perf.data*
+perf_*.txt
+perf_results.csv
+
+# Backup files
+*.backup
+*_backup/
+backup_*/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# OS files
+.DS_Store
+Thumbs.db
+
