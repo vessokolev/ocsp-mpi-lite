@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(ocsp-mpi-lite VERSION 0.9.2 LANGUAGES CXX)
+project(ocsp-mpi-lite VERSION 1.0.3 LANGUAGES CXX)
 
 # Default install prefix with version
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
