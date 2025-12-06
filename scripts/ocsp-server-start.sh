@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  --mpi N          Number of MPI processes (default: 1)"
             echo "  --port N          Port number (default: 8080)"
-            echo "  --key-size N      ECDSA key size: 256, 384, or 521 (default: 256)"
+            echo "  --key-size N      RSA key size: 2048, 3072, or 4096 (default: 2048)"
             echo "  --cert-dir DIR    Certificate directory (default: ocsp_certs_256)"
             echo "  --enable-logging  Enable request logging"
             echo "  --debug, -d       Enable verbose debug logging"

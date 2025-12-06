@@ -22,9 +22,9 @@
  * 
  * Features:
  *   - RFC 6960 compliant OCSP responses
- *   - ECDSA only: Supports ECDSA P-256, P-384, P-521 (RSA not supported)
- *   - Default: P-384 for OCSP responder (CA: P-521, Sub-CA: P-384)
- *   - MPI-based parallel ECDSA signing: Each MPI process has independent RNG and signing processor
+ *   - RSA only: Supports RSA 2048, 3072, 4096 bits
+ *   - Default: 2048 bits for OCSP responder (CA: 4096, Sub-CA: 3072)
+ *   - MPI-based parallel RSA signing: Each MPI process has independent RNG and signing processor
  *   - Addresses centralized signing bottleneck: Unlike HTTPS (distributed load), OCSP concentrates
  *     all signing operations on the server, making MPI parallelization essential for performance
  *   - Includes certificate chain in response
@@ -49,7 +49,7 @@
 #include <cstdlib>  // for getenv
 #include <openssl/opensslv.h>
 #include <openssl/ocsp.h>
-#include <openssl/ec.h>
+#include <openssl/rsa.h>
 #include <openssl/pem.h>
 #include <openssl/err.h>
 #include <openssl/x509.h>
@@ -67,6 +67,7 @@
 #include <sys/fcntl.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>  // For struct iovec
 #include <signal.h>
 #include <errno.h>
 #include <time.h>  // For tzset()
@@ -155,39 +156,39 @@ inline void log_to_journal(LogLevel level, const std::string& message,
                           const std::map<std::string, std::string>& fields = {}) {
     int priority = static_cast<int>(level);
     
-    // Build argument list for sd_journal_send
-    // Format: "KEY=value", NULL-terminated
-    std::vector<const char*> args;
-    args.reserve(10 + fields.size() * 2);  // Pre-allocate
+    // Build iovec array for sd_journal_sendv
+    // Format: "KEY=value" as iovec entries
+    static thread_local std::vector<std::string> string_storage;
+    static thread_local std::vector<struct iovec> iovecs;
+    string_storage.clear();
+    iovecs.clear();
     
     // Base fields
-    std::string msg_field = "MESSAGE=" + message;
-    std::string prio_field = "PRIORITY=" + std::to_string(priority);
-    std::string ident_field = "SYSLOG_IDENTIFIER=ocsp-mpi-lite";
+    string_storage.push_back("MESSAGE=" + message);
+    string_storage.push_back("PRIORITY=" + std::to_string(priority));
+    string_storage.push_back("SYSLOG_IDENTIFIER=ocsp-mpi-lite");
     
-    // Store strings to keep them alive
-    static thread_local std::vector<std::string> string_storage;
-    string_storage.clear();
-    string_storage.push_back(msg_field);
-    string_storage.push_back(prio_field);
-    string_storage.push_back(ident_field);
-    
-    args.push_back(string_storage[0].c_str());
-    args.push_back(string_storage[1].c_str());
-    args.push_back(string_storage[2].c_str());
+    // Build iovec structures
+    for (const auto& str : string_storage) {
+        struct iovec iov;
+        iov.iov_base = const_cast<char*>(str.c_str());
+        iov.iov_len = str.length();
+        iovecs.push_back(iov);
+    }
     
     // Add custom fields
     for (const auto& [key, value] : fields) {
         std::string field_key = "OCSP_" + key + "=" + value;
         string_storage.push_back(field_key);
-        args.push_back(string_storage.back().c_str());
+        struct iovec iov;
+        iov.iov_base = const_cast<char*>(string_storage.back().c_str());
+        iov.iov_len = string_storage.back().length();
+        iovecs.push_back(iov);
     }
-    
-    args.push_back(nullptr);  // NULL terminator
     
     // Send to journal (if available, otherwise fallback to stdout)
     #ifdef HAVE_SYSTEMD
-    sd_journal_sendv(args.data(), args.size());
+    sd_journal_sendv(iovecs.data(), iovecs.size());
     #else
     // Fallback: print to stdout with structured format
     std::cout << message;
@@ -297,8 +298,8 @@ struct OCSPServerCerts {
     STACK_OF(X509)* chain;  // Certificate chain (Sub-CA, Root CA)
     X509_CRL* crl;  // Certificate Revocation List
     X509_STORE* store;  // Trust store for certificate validation
-    int curve_nid = NID_X9_62_prime256v1;  // Default to P-256
-    std::string curve_name;
+    int rsa_key_size = 2048;  // Default to 2048 bits
+    std::string key_size_str;
     std::string crl_file_path;  // Store CRL file path for hot reload
     
     // File paths for hot reload of keys and certificates
@@ -317,7 +318,7 @@ struct OCSPServerCerts {
     mutable std::shared_mutex cert_mutex;
     
     OCSPServerCerts() : responder_key(nullptr), responder_cert(nullptr), 
-                        chain(nullptr), crl(nullptr), store(nullptr), curve_nid(0) {}
+                        chain(nullptr), crl(nullptr), store(nullptr), rsa_key_size(0) {}
     
     ~OCSPServerCerts() {
         if (responder_key) EVP_PKEY_free(responder_key);
@@ -412,17 +413,17 @@ X509_CRL* load_crl(const std::string& crl_file) {
     return crl;
 }
 
-// Get curve name from NID
-std::string get_curve_name(int nid) {
-    switch (nid) {
-        case NID_X9_62_prime256v1:
-            return "P-256";
-        case NID_secp384r1:
-            return "P-384";
-        case NID_secp521r1:
-            return "P-521";
+// Get RSA key size string
+std::string get_rsa_key_size_str(int key_size) {
+    switch (key_size) {
+        case 2048:
+            return "RSA-2048";
+        case 3072:
+            return "RSA-3072";
+        case 4096:
+            return "RSA-4096";
         default:
-            return "Unknown";
+            return "RSA-" + std::to_string(key_size);
     }
 }
 
@@ -587,20 +588,17 @@ bool reload_certificates(OCSPServerCerts* ocsp_certs) {
         }
     }
     
-    // Detect curve from new key
-    int new_curve_nid = NID_X9_62_prime256v1;
-    std::string new_curve_name = "prime256v1";
+    // Detect RSA key size from new key
+    int new_rsa_key_size = 2048;
+    std::string new_key_size_str = "RSA-2048";
     #pragma GCC diagnostic push
     #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    const EC_KEY* ec_key = EVP_PKEY_get0_EC_KEY(new_key);
-    if (ec_key) {
-        const EC_GROUP* group = EC_KEY_get0_group(ec_key);
-        if (group) {
-            new_curve_nid = EC_GROUP_get_curve_name(group);
-            const char* curve_name_cstr = OBJ_nid2sn(new_curve_nid);
-            if (curve_name_cstr) {
-                new_curve_name = curve_name_cstr;
-            }
+    const RSA* rsa_key = EVP_PKEY_get0_RSA(new_key);
+    if (rsa_key) {
+        int key_bits = RSA_bits(rsa_key);
+        if (key_bits > 0) {
+            new_rsa_key_size = key_bits;
+            new_key_size_str = get_rsa_key_size_str(key_bits);
         }
     }
     #pragma GCC diagnostic pop
@@ -624,11 +622,11 @@ bool reload_certificates(OCSPServerCerts* ocsp_certs) {
         ocsp_certs->responder_key = new_key;
         ocsp_certs->responder_cert = new_cert;
         ocsp_certs->chain = new_chain;
-        ocsp_certs->curve_nid = new_curve_nid;
-        ocsp_certs->curve_name = new_curve_name;
+        ocsp_certs->rsa_key_size = new_rsa_key_size;
+        ocsp_certs->key_size_str = new_key_size_str;
     }
     
-    std::cerr << "Certificates and key reloaded successfully (curve: " << new_curve_name << ")" << std::endl;
+    std::cerr << "Certificates and key reloaded successfully (key size: " << new_key_size_str << ")" << std::endl;
     return true;
 }
 
@@ -676,14 +674,14 @@ OCSPServerCerts* load_ocsp_certificates(
     
     OCSPServerCerts* ocsp_certs = new OCSPServerCerts();
     
-    int curve_nid = NID_X9_62_prime256v1;  // Default to P-256
+    int rsa_key_size = 2048;  // Default to 2048 bits
     std::string key_file, cert_file, chain_file, crl_file;
     
     // If file paths are provided, use them; otherwise use directory-based paths
     if (!key_file_path.empty()) {
         key_file = key_file_path;
     } else {
-        // No need to set curve_nid here - will be detected from loaded key
+        // No need to set rsa_key_size here - will be detected from loaded key
         key_file = cert_dir + "/ocsp_responder_key.pem";
     }
     
@@ -712,32 +710,32 @@ OCSPServerCerts* load_ocsp_certificates(
         return nullptr;
     }
     
-    // Always determine curve from the loaded key (more reliable than key_size parameter)
+    // Always determine RSA key size from the loaded key (more reliable than key_size parameter)
     #pragma GCC diagnostic push
     #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    const EC_KEY* ec_key = EVP_PKEY_get0_EC_KEY(ocsp_certs->responder_key);
-    if (ec_key) {
-        const EC_GROUP* group = EC_KEY_get0_group(ec_key);
-        if (group) {
-            curve_nid = EC_GROUP_get_curve_name(group);
+    const RSA* rsa_key = EVP_PKEY_get0_RSA(ocsp_certs->responder_key);
+    if (rsa_key) {
+        int key_bits = RSA_bits(rsa_key);
+        if (key_bits > 0) {
+            rsa_key_size = key_bits;
         }
     }
     #pragma GCC diagnostic pop
     
-    // Fallback to key_size only if curve detection failed
-    if (curve_nid == 0) {
+    // Fallback to key_size only if RSA key size detection failed
+    if (rsa_key_size == 0 || rsa_key_size < 512) {
         switch (key_size) {
-            case 256:
-                curve_nid = NID_X9_62_prime256v1;
+            case 2048:
+                rsa_key_size = 2048;
                 break;
-            case 384:
-                curve_nid = NID_secp384r1;
+            case 3072:
+                rsa_key_size = 3072;
                 break;
-            case 521:
-                curve_nid = NID_secp521r1;
+            case 4096:
+                rsa_key_size = 4096;
                 break;
             default:
-                curve_nid = NID_X9_62_prime256v1;
+                rsa_key_size = 2048;
                 break;
         }
     }
@@ -783,8 +781,8 @@ OCSPServerCerts* load_ocsp_certificates(
         }
     }
     
-    ocsp_certs->curve_nid = curve_nid;
-    ocsp_certs->curve_name = get_curve_name(curve_nid);
+    ocsp_certs->rsa_key_size = rsa_key_size;
+    ocsp_certs->key_size_str = get_rsa_key_size_str(rsa_key_size);
     
     return ocsp_certs;
 }
@@ -1522,7 +1520,7 @@ int main(int argc, char* argv[]) {
             std::cout << "  bind_addresses  Comma-separated list of IP addresses to bind to" << std::endl;
             std::cout << "                  Default: \"0.0.0.0,::\" (all interfaces)" << std::endl;
             std::cout << "  port            Port number (default: 8080)" << std::endl;
-            std::cout << "  key_size        ECDSA key size: 256, 384, or 521 (default: 384 for OCSP responder)" << std::endl;
+            std::cout << "  key_size        RSA key size: 2048, 3072, or 4096 (default: 2048 for OCSP responder)" << std::endl;
             std::cout << "  cert_dir        Certificate directory (required)" << std::endl;
             std::cout << "  num_threads     Number of worker threads per MPI process (default: 1)" << std::endl;
             std::cout << std::endl;
@@ -1571,7 +1569,7 @@ int main(int argc, char* argv[]) {
     // Parse arguments: [bind_addresses] [port] [key_size] [cert_dir] [num_threads]
     std::string bind_addresses_str = "0.0.0.0,::";
     int port = 8080;
-    int key_size = 384;  // Default to 384 bits (OCSP responder key size)
+    int key_size = 2048;  // Default to 2048 bits (OCSP responder key size)
     std::string cert_dir = "ocsp_certs";
     int num_threads = 1;  // Default to 1 thread per MPI process
     
@@ -1586,14 +1584,14 @@ int main(int argc, char* argv[]) {
         }
     }
     if (argc > arg_idx) port = std::atoi(argv[arg_idx++]);
-    // key_size is optional - if next arg is numeric and < 1000, it's likely key_size
+    // key_size is optional - if next arg is numeric and looks like RSA key size, it's likely key_size
     // Otherwise, it's cert_dir (directory names don't start with digits typically)
     if (argc > arg_idx) {
         std::string next_arg = argv[arg_idx];
-        // Check if it looks like a key_size (3 digits: 256, 384, 521)
-        if (next_arg.length() == 3 && std::all_of(next_arg.begin(), next_arg.end(), ::isdigit)) {
+        // Check if it looks like a key_size (4 digits: 2048, 3072, 4096)
+        if (next_arg.length() == 4 && std::all_of(next_arg.begin(), next_arg.end(), ::isdigit)) {
             int val = std::atoi(next_arg.c_str());
-            if (val == 256 || val == 384 || val == 521) {
+            if (val == 2048 || val == 3072 || val == 4096) {
                 key_size = val;
                 arg_idx++;
             }
@@ -1651,7 +1649,7 @@ int main(int argc, char* argv[]) {
         std::cout << "Worker threads per process: " << num_threads << std::endl;
         std::cout << "Total workers: " << (mpi_size * num_threads) << std::endl;
         std::cout << "Port: " << port << std::endl;
-        std::cout << "Key size: " << key_size << " bits (" << ocsp_certs->curve_name << ")" << std::endl;
+            std::cout << "Key size: " << ocsp_certs->rsa_key_size << " bits (" << ocsp_certs->key_size_str << ")" << std::endl;
         std::cout << "Certificate chain: " << (ocsp_certs->chain ? sk_X509_num(ocsp_certs->chain) : 0) 
                   << " certificates" << std::endl;
         std::cout << "CRL loaded: " << (ocsp_certs->crl ? "Yes" : "No") << std::endl;

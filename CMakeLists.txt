@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(ocsp-mpi-lite VERSION 0.9.2 LANGUAGES CXX)
+project(ocsp-mpi-lite VERSION 1.0.3 LANGUAGES CXX)
 
 # Default install prefix with version
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
@@ -100,6 +100,10 @@ if(SYSTEMD_FOUND)
     target_include_directories(ocsp_mpi_server PRIVATE ${SYSTEMD_INCLUDE_DIRS})
     target_compile_options(ocsp_mpi_server PRIVATE ${SYSTEMD_CFLAGS_OTHER})
     target_compile_definitions(ocsp_mpi_server PRIVATE HAVE_SYSTEMD)
+    # Ensure systemd library is linked (pkg-config may not always provide it)
+    if(NOT SYSTEMD_LIBRARIES)
+        target_link_libraries(ocsp_mpi_server PRIVATE systemd)
+    endif()
     message(STATUS "systemd journal logging enabled")
 else()
     message(WARNING "systemd not found - falling back to std::cout logging")

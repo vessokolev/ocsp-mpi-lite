@@ -21,7 +21,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Performance test: 2, 4, and 6 MPI processes with 384-bit ECDSA certificates
+# Performance test: 2, 4, and 6 MPI processes with 2048-bit RSA certificates
 # Tests different MPI binding configurations
 
 set -e
@@ -34,13 +34,13 @@ export VIRTUAL_ENV=/home/vesso/venv-openmpi-clang
 export PATH=$VIRTUAL_ENV/bin:${PATH}
 export LD_LIBRARY_PATH=$VIRTUAL_ENV/lib:${LD_LIBRARY_PATH}
 
-CERT_DIR="ocsp_certs_384"
+CERT_DIR="ocsp_certs_2048"
 PORT=8080
 DURATION=30
 CLIENT_THREADS=50
 
 echo "============================================================"
-echo "MPI Performance Test: 2, 4, 6 processes with 384-bit ECDSA"
+echo "MPI Performance Test: 2, 4, 6 processes with 2048-bit RSA"
 echo "============================================================"
 echo "Certificate directory: $CERT_DIR"
 echo "Test duration: $DURATION seconds"

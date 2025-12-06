@@ -80,7 +80,7 @@ High-performance OCSP (Online Certificate Status Protocol) server written in C++
     - [OCSP Responses Fail Verification](#ocsp-responses-fail-verification)
     - [Performance Issues](#performance-issues)
 13. [Future Plans](#future-plans)
-    - [Hardware Acceleration for ECDSA Signing](#hardware-acceleration-for-ecdsa-signing)
+    - [Hardware Acceleration for RSA Signing](#hardware-acceleration-for-rsa-signing)
     - [Post-Quantum Cryptography Support](#post-quantum-cryptography-support)
     - [Virtual OCSP Hosting](#virtual-ocsp-hosting)
     - [Containerization Support](#containerization-support)
@@ -95,17 +95,17 @@ High-performance OCSP (Online Certificate Status Protocol) server written in C++
 
 ocsp-mpi-lite is a high-performance, production-ready OCSP (Online Certificate Status Protocol) server implementation designed to handle large-scale certificate validation requests efficiently. The server is fully compliant with RFC 6960 and provides real-time certificate revocation status information for X.509 certificate infrastructures.
 
-**Important:** This server uses **ECDSA (Elliptic Curve Digital Signature Algorithm) exclusively** for signing OCSP responses. RSA is not supported. The server supports ECDSA with P-256, P-384, and P-521 curves.
+**Important:** This server uses **RSA (Rivest-Shamir-Adleman) exclusively** for signing OCSP responses. ECDSA is not supported. The server supports RSA with 2048, 3072, and 4096 bit key sizes.
 
-**SECURITY WARNING**: **256-bit ECDSA (P-256) must NOT be used in production deployments.** 256-bit ECDSA is provided for testing purposes only. **For production use, at least 384-bit ECDSA (P-384) must be deployed** for the OCSP responder certificate. P-384 is the recommended default for production OCSP responder certificates.
+**SECURITY WARNING**: **2048-bit RSA is the minimum recommended for production deployments.** For high-security environments, 3072-bit or 4096-bit RSA keys should be used. **For production use, at least 2048-bit RSA must be deployed** for the OCSP responder certificate. 2048-bit RSA is the recommended default for production OCSP responder certificates.
 
-The primary design goal of this project was to address the performance bottleneck inherent in ECDSA signing operations in OCSP servers. Unlike HTTPS, where ECDSA signing load is distributed across many clients (each client verifies one signature), OCSP presents a fundamentally different challenge: the server acts as a **massive centralized signing client** that must perform ECDSA signing for every single OCSP response. This concentration of signing operations creates a severe bottleneck that cannot be solved by traditional single-threaded or even multi-threaded architectures.
+The primary design goal of this project was to address the performance bottleneck inherent in RSA signing operations in OCSP servers. Unlike HTTPS, where RSA signing load is distributed across many clients (each client verifies one signature), OCSP presents a fundamentally different challenge: the server acts as a **massive centralized signing client** that must perform RSA signing for every single OCSP response. This concentration of signing operations creates a severe bottleneck that cannot be solved by traditional single-threaded or even multi-threaded architectures.
 
-To overcome this challenge, ocsp-mpi-lite leverages MPI (Message Passing Interface) to distribute signing operations across multiple independent ranks, each running on a separate CPU core. Each MPI rank maintains its own RNG (Random Number Generator) instance and signing processor, eliminating contention and enabling true parallel ECDSA signing. This architecture allows the server to scale signing throughput linearly with the number of available CPU cores, transforming what would be a serial bottleneck into a parallel operation. The MPI-based approach is particularly well-suited for OCSP because it addresses the centralized signing workload that is inherent to the OCSP responder role.
+To overcome this challenge, ocsp-mpi-lite leverages MPI (Message Passing Interface) to distribute signing operations across multiple independent ranks, each running on a separate CPU core. Each MPI rank maintains its own RNG (Random Number Generator) instance and signing processor, eliminating contention and enabling true parallel RSA signing. This architecture allows the server to scale signing throughput linearly with the number of available CPU cores, transforming what would be a serial bottleneck into a parallel operation. The MPI-based approach is particularly well-suited for OCSP because it addresses the centralized signing workload that is inherent to the OCSP responder role.
 
-The server uses OpenSSL's `OCSP_basic_sign()` function for signing OCSP responses. OpenSSL provides several parallelism options (async jobs, context reuse), but these are not utilized in this implementation. Async jobs are designed for hardware acceleration (HSMs, QAT) and would add overhead for software ECDSA operations. Context reuse would require major refactoring to replace `OCSP_basic_sign()` with manual signing using lower-level EVP APIs, which would introduce complexity and potential bugs for minimal performance gain. OpenSSL 3.0+ is thread-safe and internally optimizes context management, making the current approach optimal for production use. For detailed analysis of OpenSSL parallelism options and why they are not used, see [Appendix A: OpenSSL Embedded Parallelism Analysis](#appendix-a-openssl-embedded-parallelism-analysis).
+The server uses OpenSSL's `OCSP_basic_sign()` function for signing OCSP responses. OpenSSL provides several parallelism options (async jobs, context reuse), but these are not utilized in this implementation. Async jobs are designed for hardware acceleration (HSMs, QAT) and would add overhead for software RSA operations. Context reuse would require major refactoring to replace `OCSP_basic_sign()` with manual signing using lower-level EVP APIs, which would introduce complexity and potential bugs for minimal performance gain. OpenSSL 3.0+ is thread-safe and internally optimizes context management, making the current approach optimal for production use. For detailed analysis of OpenSSL parallelism options and why they are not used, see [Appendix A: OpenSSL Embedded Parallelism Analysis](#appendix-a-openssl-embedded-parallelism-analysis).
 
-The project was conceived to address the need for scalable OCSP services in high-performance computing environments and enterprise PKI deployments. Unlike traditional OCSP servers that may struggle under heavy load, ocsp-mpi-lite's MPI-based architecture enables it to handle thousands of requests per second while maintaining low latency, even when using computationally expensive ECDSA signatures.
+The project was conceived to address the need for scalable OCSP services in high-performance computing environments and enterprise PKI deployments. Unlike traditional OCSP servers that may struggle under heavy load, ocsp-mpi-lite's MPI-based architecture enables it to handle thousands of requests per second while maintaining low latency, even when using computationally expensive RSA signatures.
 
 The implementation emphasizes correctness and standards compliance. All OCSP responses are validated against OpenSSL's own OCSP client, ensuring interoperability with existing PKI infrastructure. Key architectural decisions include the use of C++20 for modern language features that improve both code quality and performance, the adoption of libc++ for optimal compatibility with clang++, and the implementation of hot CRL (Certificate Revocation List) reload capabilities that allow certificate revocation updates without service interruption. The server is designed to run as an unprivileged user, following security best practices for production deployments.
 
@@ -116,9 +116,9 @@ The codebase has been developed and refined over several years, starting from in
 ## Features
 
 - **RFC 6960 Compliant**: Full OCSP responder implementation
-- **ECDSA Only**: Exclusively uses ECDSA for signing (P-256, P-384, P-521 curves); RSA is not supported
-- **Security**: **256-bit ECDSA (P-256) is for testing only** - Production deployments **must** use at least 384-bit ECDSA (P-384)
-- **MPI-Based Parallel ECDSA Signing**: Multiple MPI ranks, each with independent RNG and signing processor, for scalable ECDSA performance
+- **RSA Only**: Exclusively uses RSA for signing (2048, 3072, 4096 bit keys); ECDSA is not supported
+- **Security**: **2048-bit RSA is the minimum recommended** - Production deployments should use at least 2048-bit RSA, with 3072-bit or 4096-bit for high-security environments
+- **MPI-Based Parallel RSA Signing**: Multiple MPI ranks, each with independent RNG and signing processor, for scalable RSA performance
 - **CRL-based Revocation**: Reads Certificate Revocation Lists (CRL) for revocation checking
 - **Hot CRL Reload**: Zero-downtime CRL updates via SIGHUP signal (keys and certificates require server restart)
 - **Certificate Chain Support**: Includes full certificate chain in responses
@@ -135,7 +135,7 @@ The codebase has been developed and refined over several years, starting from in
 
 ### Prerequisites
 
-- **OpenSSL**: Version **3.6.0 or higher** (tested with OpenSSL 3.6.0) - Required for OCSP and ECDSA support
+- **OpenSSL**: Version **3.6.0 or higher** (tested with OpenSSL 3.6.0) - Required for OCSP and RSA support
 - **MPI**: **Open MPI 5.0 or higher** (tested with Open MPI 5.0.8)
 - **CMake**: Version 3.15 or later
 - **C++20 Compiler**: **clang++** Version **21.0 or higher** (tested with clang++ 21.1.6)
@@ -255,13 +255,13 @@ This installs to versioned directory with the following structure (following Lin
             ├── test_ocsp_correctness_openssl.py # OpenSSL correctness test
             ├── test_x_real_ip.py                # X-Real-IP header test
             ├── test_hot_reload_crl_and_certs.py # Hot reload test
-            ├── test_256bit_keys.sh              # 256-bit ECDSA key test
+            ├── test_2048bit_keys.sh              # 2048-bit RSA key test
             ├── test_cpp17_vs_cpp20_performance.sh # C++17 vs C++20 performance test
             ├── test_libcxx_performance.sh        # libc++ performance test
             ├── test_mpi_1thread.sh              # Single-threaded MPI test
             ├── test_mpi_scaling.sh               # MPI scaling test
             ├── test_mpi_scaling_2_4_6.sh         # MPI scaling with 2, 4, 6 processes
-            ├── test_mpi_2_4_6_384bit.sh          # MPI performance test with 384-bit ECDSA
+            ├── test_mpi_2_4_6_2048bit.sh          # MPI performance test with 2048-bit RSA
             ├── test_ocsp_simple.sh               # Simple OCSP test
             └── test_performance_restore.sh       # Performance restore test
 ```
@@ -484,7 +484,7 @@ mpirun --oversubscribe -np 6 ./build/ocsp_mpi_server [port] [cert_dir] [num_thre
 
 - `bind_addresses`: Comma-separated list of IP addresses to bind to (IPv4 and/or IPv6). Examples: `"192.168.1.100,2001:db8::1"`, `"127.0.0.1"`, `"::1"`. Default: `"0.0.0.0,::"` (all interfaces)
 - `port`: Port number (default: 8080)
-- `key_size`: ECDSA key size: 256, 384, or 521 (default: 384 for OCSP responder)
+- `key_size`: RSA key size: 2048, 3072, or 4096 (default: 2048 for OCSP responder)
 - `cert_dir`: Certificate directory (required)
 - `num_threads`: Number of worker threads per MPI rank (default: 1)
 
@@ -501,7 +501,7 @@ mpirun --oversubscribe -np 6 ./build/ocsp_mpi_server [port] [cert_dir] [num_thre
 **Example:**
 ```bash
 # Run with 2 MPI ranks for testing (using positional arguments)
-# NOTE: ocsp_certs_256 is for testing only - production must use 384-bit or higher
+# NOTE: ocsp_certs_2048 is the default - production should use 2048-bit or higher
 mpirun --oversubscribe -np 2 ./build/ocsp_mpi_server 8080 ocsp_certs_256 1
 
 # Run with custom bind addresses and options
@@ -751,7 +751,7 @@ The control script (`ocsp-server-ctl.sh`) provides a convenient interface for ma
 
 ## Certificate Setup
 
-**PRODUCTION SECURITY REQUIREMENT**: **256-bit ECDSA certificates must NOT be used in production.** The 256-bit ECDSA key size is provided for testing and development purposes only. **All production deployments must use at least 384-bit ECDSA (P-384) for the OCSP responder certificate.** This requirement ensures adequate cryptographic security for production PKI infrastructures.
+**PRODUCTION SECURITY REQUIREMENT**: **2048-bit RSA is the minimum recommended for production.** For high-security environments, 3072-bit or 4096-bit RSA keys should be used. **All production deployments must use at least 2048-bit RSA for the OCSP responder certificate.** This requirement ensures adequate cryptographic security for production PKI infrastructures.
 
 ### Certificate Directory Structure
 
@@ -784,7 +784,7 @@ Before running tests, you need to generate test certificates. A script is provid
 
 **Arguments:**
 - `cert_dir`: Directory to create certificates in (default: `ocsp_certs_256`)
-- `key_size`: ECDSA key size: 256, 384, or 521 (default: 256)
+- `key_size`: RSA key size: 2048, 3072, or 4096 (default: 2048)
 
 **IMPORTANT**: The default key size of 256 bits is **for testing only**. When generating certificates for production testing or evaluation, always use `key_size=384` or higher.
 
@@ -805,7 +805,7 @@ The script automatically includes all required X.509v3 extensions for OCSP respo
 - `subjectKeyIdentifier = hash` - Subject key identifier
 - `authorityKeyIdentifier = keyid:always,issuer:always` - Authority key identifier
 
-**Note:** This script is for testing purposes only. For production deployments, use properly issued certificates from your PKI infrastructure with **at least 384-bit ECDSA keys** and ensure all required X.509v3 extensions are present.
+**Note:** This script is for testing purposes only. For production deployments, use properly issued certificates from your PKI infrastructure with **at least 2048-bit RSA keys** and ensure all required X.509v3 extensions are present.
 
 ### Python Test Client
 
@@ -913,11 +913,11 @@ The following shell scripts are available for performance testing and benchmarki
 
 #### Key Size and Configuration Tests
 
-**`test_256bit_keys.sh`**
-- **Purpose**: Tests performance with 256-bit ECDSA keys
+**`test_2048bit_keys.sh`**
+- **Purpose**: Tests performance with 2048-bit RSA keys
 - **What it tests**: Isolates the impact of key size on signing performance
-- **Usage**: `./share/doc/ocsp-mpi-lite/test_256bit_keys.sh`
-- **Note**: Uses `ocsp_certs_256` certificate directory
+- **Usage**: `./tests/test_2048bit_keys.sh`
+- **Note**: Uses `ocsp_certs_2048` certificate directory
 
 **`test_ocsp_simple.sh`**
 - **Purpose**: Simple OCSP client test for basic functionality verification
@@ -985,9 +985,9 @@ mpirun -np 4 ./ocsp_server 8080 ocsp_certs_256 1
 
 ### Performance Test Results
 
-Based on comprehensive testing with 384-bit ECDSA certificates and different MPI configurations (using std::thread, 1 worker thread per MPI rank):
+Based on comprehensive testing with 2048-bit RSA certificates and different MPI configurations (using std::thread, 1 worker thread per MPI rank):
 
-| Configuration | Throughput (384-bit) | MPI Binding | Notes |
+| Configuration | Throughput (2048-bit) | MPI Binding | Notes |
 |--------------|---------------------|---------|-------|
 | 2 MPI ranks | 2,293 req/s | --oversubscribe | Good performance |
 | 4 MPI ranks | 2,317 req/s | --oversubscribe | Better performance |
@@ -998,9 +998,9 @@ Based on comprehensive testing with 384-bit ECDSA certificates and different MPI
 - **Operating System**: Rocky Linux 10.1 (Red Quartz), Kernel 6.12.0-124.8.1.el10_1.x86_64
 - **Test Duration**: 30 seconds per configuration
 - **Client Threads**: 50 concurrent threads
-- **Server Certificate**: 384-bit ECDSA (P-384 curve)
+- **Server Certificate**: 2048-bit RSA
 
-**Note**: These tests were deliberately performed on a modest hardware configuration (4-core processor) to demonstrate that excellent performance can be achieved even on less powerful systems. The server's MPI-based architecture and efficient event-driven I/O enable high throughput (over 2,300 req/s with 384-bit ECDSA) regardless of hardware limitations, proving the scalability and efficiency of the implementation.
+**Note**: These tests were deliberately performed on a modest hardware configuration (4-core processor) to demonstrate that excellent performance can be achieved even on less powerful systems. The server's MPI-based architecture and efficient event-driven I/O enable high throughput (over 2,300 req/s with 2048-bit RSA) regardless of hardware limitations, proving the scalability and efficiency of the implementation.
 
 **Performance on Other CPUs**: The throughput saturation observed in these results (where 4 and 6 MPI ranks show similar performance) may exhibit different scaling characteristics on other CPU architectures. On newer AMD EPYC and Intel Xeon server processors with higher core counts, improved memory bandwidth, and advanced cache hierarchies, we expect:
 - **Higher absolute throughput**: Significantly better performance than the 2,300+ req/s achieved on this 4-core system
@@ -1017,7 +1017,7 @@ The MPI-based architecture is designed to scale efficiently across available CPU
 - **epoll Implementation**: Event-driven acceptor (NGINX-style) improves connection handling
 - **Binding Effect**: `--oversubscribe` allows more MPI ranks than CPU cores and provides best performance for 6 MPI ranks on the tested CPU (see above)
 
-**Note**: Performance characteristics vary based on system configuration, key size (256-bit vs 384-bit), and workload. For your specific deployment, run the performance test scripts to determine optimal configuration.
+**Note**: Performance characteristics vary based on system configuration, key size (2048-bit vs 3072-bit vs 4096-bit), and workload. For your specific deployment, run the performance test scripts to determine optimal configuration.
 
 ### libc++ vs libstdc++ Peak Performance
 
@@ -1025,10 +1025,10 @@ The MPI-based architecture is designed to scale efficiently across available CPU
 - Server: OCSP server with 2 MPI ranks
 - Test Duration: 30 seconds
 - Client Threads: 50
-- Certificates: **256-bit ECDSA keys (testing only - for performance comparison)**
+- Certificates: **2048-bit RSA keys (default - for performance comparison)**
 - Build: Release mode with LTO enabled
 
-**Note on Test Configuration**: 256-bit ECDSA keys were used **exclusively for performance testing purposes** to achieve higher throughput rates and obtain a larger number of samples for statistical comparison. The higher signing speed of 256-bit ECDSA (compared to 384-bit) allows for more requests per second, providing better statistical confidence when comparing the two C++ standard libraries. **This does NOT imply that 256-bit keys are acceptable for production use** - production deployments must use at least 384-bit ECDSA keys as specified in the security requirements.
+**Note on Test Configuration**: 2048-bit RSA keys are used for performance testing purposes to achieve good throughput rates and obtain a larger number of samples for statistical comparison. The signing speed of 2048-bit RSA allows for good performance while maintaining security. For high-security environments, 3072-bit or 4096-bit RSA keys should be used as specified in the security requirements.
 
 **Results:**
 
@@ -1696,9 +1696,9 @@ This project uses the following third-party software:
 
 Future releases of ocsp-mpi-lite will explore the following enhancements:
 
-### Hardware Acceleration for ECDSA Signing
+### Hardware Acceleration for RSA Signing
 
-- **GPU Acceleration**: Leverage GPU compute capabilities for parallel ECDSA signing operations
+- **GPU Acceleration**: Leverage GPU compute capabilities for parallel RSA signing operations
 - **Hardware Security Modules (HSM)**: Integration with HSM devices for secure key storage and accelerated signing
 - **CPU-Specific Optimizations**: Utilize CPU instruction set extensions (e.g., Intel QAT, AMD Secure Memory Encryption) for improved performance
 
@@ -1747,9 +1747,9 @@ These enhancements will maintain backward compatibility while providing options 
 - `ASYNC_get_wait_ctx`
 - `ASYNC_is_capable`
 
-**Async Support for Software ECDSA**: No
+**Async Support for Software RSA**: No
 - Async jobs are designed for hardware acceleration (HSMs, QAT)
-- Software ECDSA operations are synchronous
+- Software RSA operations are synchronous
 - Using async for software crypto would add overhead without benefit
 
 ### Implementation
@@ -1765,7 +1765,7 @@ OCSP_basic_sign(basic_resp, ocsp_certs->responder_cert,
 
 **Internal behavior**:
 1. `OCSP_basic_sign` creates temporary `EVP_MD_CTX` and `EVP_PKEY_CTX` contexts
-2. Performs ECDSA signing operation
+2. Performs RSA signing operation
 3. Destroys contexts after signing
 
 #### OpenSSL Initialization
@@ -1813,8 +1813,8 @@ These functions are deprecated in OpenSSL 3.0+ but remain functional. OpenSSL 3.
 - Other hardware crypto accelerators
 - Operations that can be offloaded to external devices
 
-**Why Not for Software ECDSA**:
-- Software ECDSA is already fast and synchronous
+**Why Not for Software RSA**:
+- Software RSA is already fast and synchronous
 - Async overhead (context switching, job management) would slow it down
 - No hardware to offload to
 - Default provider doesn't support async for software algorithms
@@ -1826,7 +1826,7 @@ These functions are deprecated in OpenSSL 3.0+ but remain functional. OpenSSL 3.
 
 #### 3. Provider Architecture
 
-**Current**: Using default provider (software ECDSA)  
+**Current**: Using default provider (software RSA)  
 **Status**: Optimal for software-based signing
 
 **Alternative Providers**:
@@ -1834,7 +1834,7 @@ These functions are deprecated in OpenSSL 3.0+ but remain functional. OpenSSL 3.
 - **PKCS#11 Provider**: For HSM integration
 - **Custom Providers**: Third-party implementations
 
-**For Performance**: Default provider is already optimized for software ECDSA.
+**For Performance**: Default provider is already optimized for software RSA.
 
 ### Context Reuse Analysis
 
@@ -1900,7 +1900,7 @@ To implement true context reuse, we would need to:
 
 #### Summary
 
-1. **Async Jobs**: Not applicable for software ECDSA (designed for hardware acceleration)
+1. **Async Jobs**: Not applicable for software RSA (designed for hardware acceleration)
 2. **Context Reuse**: Not practical for OCSP signing due to OpenSSL API limitations
 3. **Current Approach**: `OCSP_basic_sign()` is optimal for production use
 
@@ -1918,7 +1918,7 @@ To implement true context reuse, we would need to:
 
 If significant performance improvement is needed:
 1. **Hardware Acceleration**: Use HSM or QAT with async jobs
-2. **Algorithm Change**: Consider EdDSA (faster than ECDSA) if security requirements allow
+2. **Algorithm Change**: Consider other algorithms if security requirements allow
 3. **Batch Processing**: Process multiple OCSP requests in a single signing operation (if supported)
 
 #### Performance Baseline

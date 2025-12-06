@@ -21,7 +21,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Test with 256-bit keys to isolate key size impact
+# Test with 2048-bit RSA keys to isolate key size impact
 
 set -e
 
@@ -29,14 +29,14 @@ export VIRTUAL_ENV=/home/vesso/venv-openmpi-clang
 export PATH=$VIRTUAL_ENV/bin:${PATH}
 export LD_LIBRARY_PATH=$VIRTUAL_ENV/lib:${LD_LIBRARY_PATH}
 
-CERT_DIR="ocsp_certs_256"
+CERT_DIR="ocsp_certs_2048"
 PORT=8080
 REQUESTS=5000
 THREADS=30
 WORKER_THREADS=1
 
 echo "============================================================"
-echo "Testing with 256-bit keys (original size)"
+echo "Testing with 2048-bit RSA keys (default size)"
 echo "============================================================"
 echo "Certificates: $CERT_DIR"
 echo "Port: $PORT"
@@ -52,13 +52,13 @@ sleep 2
 
 # Start server
 echo "Starting server..."
-mpirun -np 1 ./build/ocsp_mpi_server $PORT 256 $CERT_DIR $WORKER_THREADS > /tmp/test_256bit_server.log 2>&1 &
+mpirun -np 1 ./build/ocsp_mpi_server $PORT 2048 $CERT_DIR $WORKER_THREADS > /tmp/test_2048bit_server.log 2>&1 &
 SERVER_PID=$!
 sleep 5
 
 # Create OCSP request
 echo "Creating OCSP request..."
-ocsp_request_file="/tmp/ocsp_request_256.der"
+ocsp_request_file="/tmp/ocsp_request_2048.der"
 openssl ocsp -issuer $CERT_DIR/sub_ca_cert.pem -cert $CERT_DIR/user1_cert.pem -reqout $ocsp_request_file 2>/dev/null
 if [ $? -ne 0 ]; then
     echo "ERROR: Failed to create OCSP request"
@@ -118,7 +118,7 @@ print(f"  Time: {elapsed:.2f}s")
 print(f"  Throughput: {throughput:.2f} req/s")
 print(f"")
 print(f"Target (original): 4,677 req/s")
-print(f"Current (256-bit): {throughput:.2f} req/s")
+print(f"Current (2048-bit RSA): {throughput:.2f} req/s")
 PYEOF
 
 # Cleanup

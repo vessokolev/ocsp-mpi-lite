@@ -13,24 +13,24 @@ echo "Generating Test Certificates for OCSP Server"
 echo "=========================================="
 echo "Certificate directory: $CERT_DIR"
 echo "Key sizes:"
-echo "  Root CA: 521 bits (secp521r1)"
-echo "  Sub-CA: 384 bits (secp384r1)"
-echo "  OCSP Responder: 384 bits (secp384r1)"
-echo "  User certificates: 384 bits (secp384r1)"
+echo "  Root CA: 4096 bits (RSA)"
+echo "  Sub-CA: 3072 bits (RSA)"
+echo "  OCSP Responder: 2048 bits (RSA)"
+echo "  User certificates: 2048 bits (RSA)"
 echo ""
 
 # Create certificate directory
 mkdir -p "$CERT_DIR"
 
-# Define curves for each certificate level
-ROOT_CA_CURVE="secp521r1"      # 521 bits
-SUB_CA_CURVE="secp384r1"       # 384 bits
-OCSP_CURVE="secp384r1"         # 384 bits
-USER_CURVE="secp384r1"         # 384 bits
+# Define RSA key sizes for each certificate level
+ROOT_CA_KEY_SIZE=4096      # 4096 bits
+SUB_CA_KEY_SIZE=3072       # 3072 bits
+OCSP_KEY_SIZE=2048         # 2048 bits
+USER_KEY_SIZE=2048         # 2048 bits
 
-# Generate Root CA private key (521 bits)
-echo "1. Generating Root CA private key (521 bits)..."
-openssl ecparam -genkey -name "$ROOT_CA_CURVE" -out "$CERT_DIR/root_ca_key.pem"
+# Generate Root CA private key (4096 bits)
+echo "1. Generating Root CA private key (4096 bits)..."
+openssl genrsa -out "$CERT_DIR/root_ca_key.pem" $ROOT_CA_KEY_SIZE
 
 # Generate Root CA certificate
 echo "2. Generating Root CA certificate..."
@@ -49,9 +49,9 @@ authorityKeyIdentifier = keyid:always,issuer:always
 EOF
 )
 
-# Generate Sub-CA private key (384 bits)
-echo "3. Generating Sub-CA private key (384 bits)..."
-openssl ecparam -genkey -name "$SUB_CA_CURVE" -out "$CERT_DIR/sub_ca_key.pem"
+# Generate Sub-CA private key (3072 bits)
+echo "3. Generating Sub-CA private key (3072 bits)..."
+openssl genrsa -out "$CERT_DIR/sub_ca_key.pem" $SUB_CA_KEY_SIZE
 
 # Generate Sub-CA certificate request
 echo "4. Generating Sub-CA certificate request..."
@@ -73,9 +73,9 @@ authorityKeyIdentifier = keyid:always,issuer:always
 EOF
 )
 
-# Generate OCSP Responder private key (384 bits)
-echo "6. Generating OCSP Responder private key (384 bits)..."
-openssl ecparam -genkey -name "$OCSP_CURVE" -out "$CERT_DIR/ocsp_responder_key.pem"
+# Generate OCSP Responder private key (2048 bits)
+echo "6. Generating OCSP Responder private key (2048 bits)..."
+openssl genrsa -out "$CERT_DIR/ocsp_responder_key.pem" $OCSP_KEY_SIZE
 
 # Generate OCSP Responder certificate request
 echo "7. Generating OCSP Responder certificate request..."
@@ -109,9 +109,9 @@ touch "$CERT_DIR/index.txt"
 echo "01" > "$CERT_DIR/serial"
 echo "unique_subject = yes" > "$CERT_DIR/index.txt.attr"
 
-# Generate first user certificate (valid, 384 bits)
-echo "11. Generating first user certificate (valid, 384 bits)..."
-openssl ecparam -genkey -name "$USER_CURVE" -out "$CERT_DIR/user1_key.pem"
+# Generate first user certificate (valid, 2048 bits)
+echo "11. Generating first user certificate (valid, 2048 bits)..."
+openssl genrsa -out "$CERT_DIR/user1_key.pem" $USER_KEY_SIZE
 openssl req -new -key "$CERT_DIR/user1_key.pem" -out "$CERT_DIR/user1_req.pem" \
     -subj "/CN=User Certificate 1/O=Test Organization/C=US"
 
@@ -150,9 +150,9 @@ authorityKeyIdentifier = keyid:always,issuer:always
 EOF
 ) -extensions v3_ee
 
-# Generate second user certificate (valid, 384 bits)
-echo "12. Generating second user certificate (valid, 384 bits)..."
-openssl ecparam -genkey -name "$USER_CURVE" -out "$CERT_DIR/user2_key.pem"
+# Generate second user certificate (valid, 2048 bits)
+echo "12. Generating second user certificate (valid, 2048 bits)..."
+openssl genrsa -out "$CERT_DIR/user2_key.pem" $USER_KEY_SIZE
 openssl req -new -key "$CERT_DIR/user2_key.pem" -out "$CERT_DIR/user2_req.pem" \
     -subj "/CN=User Certificate 2/O=Test Organization/C=US"
 
@@ -191,9 +191,9 @@ authorityKeyIdentifier = keyid:always,issuer:always
 EOF
 ) -extensions v3_ee
 
-# Generate third user certificate (will be revoked, 384 bits)
-echo "13. Generating third user certificate (will be revoked, 384 bits)..."
-openssl ecparam -genkey -name "$USER_CURVE" -out "$CERT_DIR/user3_revoked_key.pem"
+# Generate third user certificate (will be revoked, 2048 bits)
+echo "13. Generating third user certificate (will be revoked, 2048 bits)..."
+openssl genrsa -out "$CERT_DIR/user3_revoked_key.pem" $USER_KEY_SIZE
 openssl req -new -key "$CERT_DIR/user3_revoked_key.pem" -out "$CERT_DIR/user3_revoked_req.pem" \
     -subj "/CN=User Certificate 3 Revoked/O=Test Organization/C=US"
 

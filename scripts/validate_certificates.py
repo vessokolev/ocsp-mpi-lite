@@ -98,8 +98,8 @@ def check_key_certificate_match(key_file, cert_file):
     print("Verifying certificate matches private key...")
     print("  (CRITICAL: Private key must belong to this certificate)")
     
-    # Method 1: Use OpenSSL to verify certificate matches key by checking modulus/point
-    # For ECDSA, we can use openssl x509 -checkend to verify, but better method is to
+    # Method 1: Use OpenSSL to verify certificate matches key by checking modulus
+    # For RSA, we can use openssl x509 -checkend to verify, but better method is to
     # extract public keys and compare them
     
     # Extract public key from private key to temporary file
